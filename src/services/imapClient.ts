@@ -959,6 +959,26 @@ function specialMailboxFallbacks(kind: ImapSpecialMailbox): string[] {
  */
 const SPECIAL_PATHS = Symbol("specialMailboxPaths");
 
+const SPECIAL_MAILBOX_KINDS: readonly ImapSpecialMailbox[] = ["drafts", "sent"];
+
+function matchSpecialMailbox(
+  boxes: Array<{ path: string; name: string; specialUse?: string }>,
+  kind: ImapSpecialMailbox
+): string | undefined {
+  const flag = specialUseFlag(kind);
+  const special = boxes.find((box) => box.specialUse?.toLowerCase() === flag);
+  if (special) return special.path;
+  for (const fallback of specialMailboxFallbacks(kind)) {
+    const match = boxes.find(
+      (box) =>
+        box.path.toLowerCase() === fallback.toLowerCase() ||
+        box.name.toLowerCase() === fallback.toLowerCase()
+    );
+    if (match) return match.path;
+  }
+  return undefined;
+}
+
 async function resolveSpecialMailboxPath(
   client: ImapClientLike,
   kind: ImapSpecialMailbox
@@ -969,23 +989,13 @@ async function resolveSpecialMailboxPath(
   const cached = known.get(kind);
   if (cached) return cached;
   const boxes = await client.list();
-  const flag = specialUseFlag(kind);
-  const special = boxes.find((box) => box.specialUse?.toLowerCase() === flag);
-  if (special) {
-    known.set(kind, special.path);
-    return special.path;
+  // One LIST carries every special mailbox; cache them all so later steps skip LIST.
+  for (const candidate of SPECIAL_MAILBOX_KINDS) {
+    const path = matchSpecialMailbox(boxes, candidate);
+    if (path) known.set(candidate, path);
   }
-  for (const fallback of specialMailboxFallbacks(kind)) {
-    const match = boxes.find(
-      (box) =>
-        box.path.toLowerCase() === fallback.toLowerCase() ||
-        box.name.toLowerCase() === fallback.toLowerCase()
-    );
-    if (match) {
-      known.set(kind, match.path);
-      return match.path;
-    }
-  }
+  const resolved = known.get(kind);
+  if (resolved) return resolved;
   throw new Error(
     `IMAP account does not expose a ${kind === "drafts" ? "Drafts" : "Sent"} mailbox.`
   );

@@ -112,6 +112,8 @@ export interface ImapDraftUpdate {
   subject?: string;
   body?: string;
   htmlBody?: string | null;
+  /** Compute updated body/htmlBody from the fetched draft in a single IMAP round-trip. */
+  resolveContent?: (current: Draft) => { body?: string; htmlBody?: string | null };
   attachmentsToAdd?: Array<AttachmentInput | MimeDraftAttachment>;
   attachmentNamesToRemove?: string[];
 }
@@ -669,6 +671,18 @@ export class ImapDraftManager {
       }
 
       const parsed = parseDraftMime(current.raw);
+      const resolved = update.resolveContent
+        ? update.resolveContent(
+            this.toDraft(
+              draftId,
+              { ...entry, revision: current.revision },
+              current.raw,
+              current.imapId
+            )
+          )
+        : undefined;
+      const nextBody = resolved?.body !== undefined ? resolved.body : update.body;
+      const nextHtml = resolved?.htmlBody !== undefined ? resolved.htmlBody : update.htmlBody;
       const identity = update.from ? this.identityFor(update.from) : this.identityForEntry(entry);
       const account = this.imapAccountFor(identity);
       const removeNames = new Set(update.attachmentNamesToRemove ?? []);
@@ -682,8 +696,8 @@ export class ImapDraftManager {
         cc: update.cc ?? parsed.cc,
         bcc: update.bcc ?? parsed.bcc,
         subject: update.subject ?? parsed.subject,
-        body: update.body ?? parsed.body,
-        htmlBody: update.htmlBody === null ? undefined : (update.htmlBody ?? parsed.htmlBody),
+        body: nextBody ?? parsed.body,
+        htmlBody: nextHtml === null ? undefined : (nextHtml ?? parsed.htmlBody),
         attachments: [...preserved, ...(update.attachmentsToAdd ?? [])],
         messageId: parsed.messageId,
         inReplyTo: parsed.inReplyTo,
@@ -910,6 +924,330 @@ export class ImapDraftManager {
           draftId,
           { ...entry, state: "sent", revision: current.revision },
           current.raw,
+          current.imapId
+        ),
+        smtpMessageId: sent.messageId,
+        sentMessageId: sentCopy?.id,
+        messageId: parsed.messageId
+          ? `<${parsed.messageId.replace(/^<|>$/g, "")}>`
+          : sent.messageId,
+        sentAt: sentAt.toISOString(),
+        warning,
+      };
+    } catch (error) {
+      const uuid = draftUuid(draftId);
+      let uncertain = false;
+      try {
+        const registry = this.load();
+        if (registry.drafts[uuid]?.state === "sending") {
+          registry.drafts[uuid].state = "needs_review";
+          registry.drafts[uuid].warning =
+            "Sending outcome is uncertain. Verify Sent before retrying.";
+          this.save(registry);
+          uncertain = true;
+        }
+      } catch {
+        // Preserve the original failure.
+      }
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+        ...(uncertain && { uncertain }),
+      };
+    }
+  }
+
+  /**
+   * Compose and send directly over SMTP, then append the Sent copy without
+   * writing, verifying or deleting a temporary Drafts message.
+   */
+  async sendDirect(
+    input: ImapDraftCreateInput,
+    send: RawSmtpSend = this.smtpSend
+  ): Promise<ImapDraftResult> {
+    try {
+      const identity = this.identityFor(input.from);
+      const account = this.imapAccountFor(identity);
+      const recipients = [...input.to, ...(input.cc ?? []), ...(input.bcc ?? [])];
+      if (recipients.length === 0) {
+        return { success: false, error: "Give at least one recipient." };
+      }
+      const config = this.smtpConfigResolver(identity);
+      const uuid = randomUUID();
+      const raw = await composeDraftMime({
+        draftUuid: uuid,
+        from: identity.sender,
+        to: input.to,
+        cc: input.cc,
+        bcc: input.bcc,
+        subject: input.subject,
+        body: input.body,
+        htmlBody: input.htmlBody,
+        attachments: input.attachments,
+        inReplyTo: input.inReplyTo,
+        references: input.references,
+      });
+      const parsed = parseDraftMime(raw);
+      const sentAt = new Date();
+      const deliverable = prepareDraftMimeForSend(raw, sentAt);
+      let sent: SmtpSendResult;
+      try {
+        sent = await send(
+          deliverable,
+          { from: identity.email, to: recipients.map(senderEmail) },
+          config
+        );
+      } catch (error) {
+        sent = {
+          success: false,
+          error: error instanceof Error ? error.message : String(error),
+          uncertain: true,
+        };
+      }
+      if (!sent.success) {
+        return {
+          success: false,
+          error: sent.uncertain
+            ? `${sent.error ?? "SMTP outcome is uncertain."} Verify Sent before retrying.`
+            : (sent.error ?? "SMTP send failed."),
+          ...(sent.uncertain && { uncertain: true }),
+        };
+      }
+      const deps = this.depsForAccount(account);
+      let sentCopy: ImapRawMessage | null = null;
+      let warning: string | undefined;
+      if (parsed.messageId) {
+        sentCopy = await imapAppendRawMessage(
+          deliverable,
+          "sent",
+          { name: "Message-ID", value: parsed.messageId },
+          deps
+        ).catch(() => null);
+        if (!sentCopy) {
+          warning = "SMTP accepted the message, but the connector could not append its Sent copy.";
+        }
+      }
+      const entry: ImapDraftRegistryEntry = {
+        imapId: sentCopy?.id ?? "",
+        account,
+        identityId: identity.identityId,
+        fromEmail: identity.email,
+        identitySender: identity.sender,
+        identityAccountId: identity.accountId,
+        identityAccountName: identity.accountName,
+        revision: draftMimeRevision(raw),
+        messageId: parsed.messageId,
+        updatedAt: sentAt.toISOString(),
+        state: "sent",
+        smtpMessageId: sent.messageId,
+        sentImapId: sentCopy?.id,
+        warning,
+      };
+      return {
+        success: true,
+        draft: this.toDraft(`${DRAFT_PREFIX}${uuid}`, entry, raw, sentCopy?.id),
+        smtpMessageId: sent.messageId,
+        sentMessageId: sentCopy?.id,
+        messageId: parsed.messageId
+          ? `<${parsed.messageId.replace(/^<|>$/g, "")}>`
+          : sent.messageId,
+        sentAt: sentAt.toISOString(),
+        warning,
+      };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /**
+   * Apply edits to an existing managed draft in memory and send it in one pass:
+   * fetches Drafts once, keeps server sending-marker safety, skips re-appending
+   * a temporary updated draft, appends Sent, and deletes the Drafts copy.
+   */
+  async updateAndSendDraft(
+    draftId: string,
+    update: ImapDraftUpdate,
+    send: RawSmtpSend = this.smtpSend
+  ): Promise<ImapDraftResult> {
+    try {
+      const uuid = draftUuid(draftId);
+      let registry: ImapDraftRegistry;
+      const entry = await this.resolveEntry(uuid);
+      if (!entry) return { success: false, error: `Draft "${draftId}" was not found.` };
+      const duplicateRisk = {
+        success: false,
+        error: `Draft "${draftId}" previously entered the sending state. It was not retried to avoid a duplicate; verify Sent before taking further action.`,
+      };
+      if (entry.state === "sending") return duplicateRisk;
+      if (entry.state === "sent") {
+        return {
+          success: true,
+          smtpMessageId: entry.smtpMessageId,
+          sentMessageId: entry.sentImapId,
+          warning: "This draft was already sent; no second SMTP submission occurred.",
+        };
+      }
+      const current = await this.fetchCurrent(uuid, entry);
+      if (!current) {
+        const sentCopy = await this.findSentCopy(entry);
+        if (sentCopy) {
+          this.markSent(uuid, sentCopy);
+          return {
+            success: true,
+            sentMessageId: sentCopy.id,
+            warning:
+              "This draft was already sent, possibly from another device; no second SMTP submission occurred.",
+          };
+        }
+        return { success: false, error: `Draft "${draftId}" was not found on the IMAP server.` };
+      }
+      const parsed = parseDraftMime(current.raw);
+      const deps = this.depsForAccount(entry.account);
+      const priorSend = await this.findSentCopy({ ...entry, messageId: parsed.messageId });
+      if (priorSend) {
+        const removed = await imapDeleteExactMessage(current.imapId, deps).catch(() => false);
+        const warning = `This draft is already in Sent; no second SMTP submission occurred.${
+          removed ? "" : " The leftover Drafts copy could not be removed."
+        }`;
+        this.markSent(uuid, priorSend, warning);
+        return { success: true, sentMessageId: priorSend.id, warning };
+      }
+      if (this.reconcileState(uuid, entry, current) !== "draft") return duplicateRisk;
+      if (update.expectedRevision && update.expectedRevision !== current.revision) {
+        return {
+          success: false,
+          error: `Draft revision conflict: expected ${update.expectedRevision}, current revision is ${current.revision}. Read the draft again before sending.`,
+        };
+      }
+
+      const resolved = update.resolveContent
+        ? update.resolveContent(
+            this.toDraft(
+              draftId,
+              { ...entry, revision: current.revision },
+              current.raw,
+              current.imapId
+            )
+          )
+        : undefined;
+      const nextBody = resolved?.body !== undefined ? resolved.body : update.body;
+      const nextHtml = resolved?.htmlBody !== undefined ? resolved.htmlBody : update.htmlBody;
+      const identity = update.from ? this.identityFor(update.from) : this.identityForEntry(entry);
+      const account = this.imapAccountFor(identity);
+      const removeNames = new Set(update.attachmentNamesToRemove ?? []);
+      const preserved: MimeDraftAttachment[] = parsed.attachments.filter(
+        (attachment) => !removeNames.has(attachment.filename)
+      );
+      const nextTo = update.to ?? parsed.to;
+      const nextCc = update.cc ?? parsed.cc;
+      const nextBcc = update.bcc ?? parsed.bcc;
+      const recipients = [...nextTo, ...nextCc, ...nextBcc];
+      if (recipients.length === 0) {
+        return { success: false, error: `Draft "${draftId}" has no recipients.` };
+      }
+      if (!update.from && senderEmail(parsed.from) !== identity.email.toLowerCase()) {
+        return {
+          success: false,
+          error: `Draft From changed to "${parsed.from}" and no longer matches its reviewed identity "${identity.email}".`,
+        };
+      }
+      const config = this.smtpConfigResolver(identity);
+      const updatedRaw = await composeDraftMime({
+        draftUuid: uuid,
+        from: identity.sender,
+        to: nextTo,
+        cc: nextCc,
+        bcc: nextBcc,
+        subject: update.subject ?? parsed.subject,
+        body: nextBody ?? parsed.body,
+        htmlBody: nextHtml === null ? undefined : (nextHtml ?? parsed.htmlBody),
+        attachments: [...preserved, ...(update.attachmentsToAdd ?? [])],
+        messageId: parsed.messageId,
+        inReplyTo: parsed.inReplyTo,
+        references: parsed.references,
+      });
+
+      registry = this.load();
+      if (registry.drafts[uuid]?.imapId !== current.imapId) {
+        return {
+          success: false,
+          error: "Draft changed concurrently before send; read it again.",
+        };
+      }
+      registry.drafts[uuid].state = "sending";
+      registry.drafts[uuid].updatedAt = new Date().toISOString();
+      this.save(registry);
+      const marked = await imapSetKeyword(current.imapId, SENDING_KEYWORD, true, deps)
+        .then((result) => result.success)
+        .catch(() => false);
+      this.patch(uuid, (latest) => {
+        latest.remoteMarked = marked;
+      });
+
+      const sentAt = new Date();
+      const deliverable = prepareDraftMimeForSend(updatedRaw, sentAt);
+      let sent: SmtpSendResult;
+      try {
+        sent = await send(
+          deliverable,
+          { from: identity.email, to: recipients.map(senderEmail) },
+          config
+        );
+      } catch (error) {
+        sent = {
+          success: false,
+          error: error instanceof Error ? error.message : String(error),
+          uncertain: true,
+        };
+      }
+      if (!sent.success) {
+        const cleared =
+          !sent.uncertain &&
+          marked &&
+          (await imapSetKeyword(current.imapId, SENDING_KEYWORD, false, deps)
+            .then((result) => result.success)
+            .catch(() => false));
+        this.patch(uuid, (latest) => {
+          if (latest.state !== "sending") return;
+          latest.state = sent.uncertain ? "needs_review" : "draft";
+          latest.warning = sent.error;
+          if (cleared) latest.remoteMarked = false;
+        });
+        return {
+          success: false,
+          error: sent.uncertain
+            ? `${sent.error ?? "SMTP outcome is uncertain."} Verify Sent before retrying.`
+            : (sent.error ?? "SMTP send failed."),
+          ...(sent.uncertain && { uncertain: true }),
+        };
+      }
+
+      registry = this.load();
+      if (registry.drafts[uuid]) {
+        registry.drafts[uuid].state = "sent";
+        registry.drafts[uuid].smtpMessageId = sent.messageId;
+        registry.drafts[uuid].updatedAt = new Date().toISOString();
+        this.save(registry);
+      }
+
+      const { sentCopy, warning } = await this.finishSend(
+        deliverable,
+        parsed.messageId,
+        current.imapId,
+        account
+      );
+      registry = this.load();
+      if (registry.drafts[uuid]) {
+        registry.drafts[uuid].sentImapId = sentCopy?.id;
+        registry.drafts[uuid].warning = warning;
+        this.save(registry);
+      }
+      return {
+        success: true,
+        draft: this.toDraft(
+          draftId,
+          { ...entry, account, state: "sent", revision: draftMimeRevision(updatedRaw) },
+          updatedRaw,
           current.imapId
         ),
         smtpMessageId: sent.messageId,

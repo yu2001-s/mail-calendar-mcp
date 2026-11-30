@@ -109,6 +109,9 @@ function fakeGoogle() {
       };
     }
     if (url.includes("/attachments/")) return { data: b64("%PDF-1.7") };
+    if (url.includes("/upload/gmail/v1/users/me/messages/send")) {
+      return { id: "s1", threadId: "t-m1", labelIds: ["SENT"] };
+    }
     if (url === `${API}/drafts/send`) return { id: "s1", threadId: "t-m1", labelIds: ["SENT"] };
     if (url.endsWith("/modify")) return { id: "m1", threadId: "t-m1", labelIds: [] };
     if (url.endsWith("/trash")) return { id: "m1", threadId: "t-m1", labelIds: ["TRASH"] };
@@ -202,6 +205,35 @@ function fakeIcloud() {
         messageId: `<${id.slice(12)}@poieti.com>`,
         sentAt: "2026-11-24T03:27:23.000Z",
         draft: { ...draft({ from: "peter@poieti.com", to: [to], subject: `To ${to}` }) },
+      };
+    },
+    async sendDirect(input: any) {
+      recorded.push(["sendDirect", input]);
+      return {
+        success: true,
+        sentMessageId: "imap:sent-direct",
+        messageId: "<direct@poieti.com>",
+        sentAt: "2026-11-24T03:27:23.000Z",
+        draft: draft(input),
+      };
+    },
+    async updateAndSendDraft(id: string, update: any) {
+      const current = draft({
+        from: "peter@poieti.com",
+        to: ["amy@example.com"],
+        body: "Old\n\n> Quoted",
+      });
+      const resolved = update.resolveContent ? update.resolveContent(current) : {};
+      recorded.push([
+        "updateAndSendDraft",
+        [id, { ...update, ...resolved, resolveContent: undefined }],
+      ]);
+      return {
+        success: true,
+        sentMessageId: "imap:sent-edited",
+        messageId: "<edited@poieti.com>",
+        sentAt: "2026-11-24T03:27:23.000Z",
+        draft: { ...current, ...resolved },
       };
     },
     openSmtpSession() {
@@ -517,6 +549,36 @@ describe("mail tools", () => {
 
     await call("mail_send", { draftId: "apple-draft:new", revision: "r1" });
     expect(icloud.recorded.at(-1)).toEqual(["sendDraft", ["apple-draft:new", "r1"]]);
+
+    const directIcloud = await call("mail_send_direct", {
+      to: ["amy@example.com"],
+      subject: "Quick",
+      body: "Fast path",
+    });
+    expect(directIcloud).toMatchObject({ sent: true, account: "iCloud", id: "imap:sent-direct" });
+    expect(icloud.recorded.at(-1)).toEqual([
+      "sendDirect",
+      expect.objectContaining({ from: "peter@poieti.com", body: "Fast path\n\nPeter" }),
+    ]);
+
+    const editedAndSent = await call("mail_send", {
+      draftId: "apple-draft:new",
+      revision: "r1",
+      body: "Updated body",
+    });
+    expect(editedAndSent).toMatchObject({ sent: true, account: "iCloud", id: "imap:sent-edited" });
+    expect(icloud.recorded.at(-1)?.[0]).toBe("updateAndSendDraft");
+
+    const directGmail = await call("mail_send_direct", {
+      from: ME,
+      to: ["amy@example.com"],
+      subject: "Direct Gmail",
+      body: "Hi",
+    });
+    expect(directGmail).toMatchObject({ sent: true, account: ME, id: `gmail:m:${ME}:s1` });
+    expect(gmail.calls.some((c) => c.url.includes("/upload/gmail/v1/users/me/messages/send"))).toBe(
+      true
+    );
   });
 
   it("labels, marks and moves messages in their own accounts", async () => {

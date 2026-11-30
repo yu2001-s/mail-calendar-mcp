@@ -442,8 +442,8 @@ describe("IMAP-backed drafts", () => {
     expect(sent.success).toBe(true);
     expect(sent.warning).toBeUndefined();
     expect(fake.boxes.get("Sent")?.size).toBe(1);
-    // Drafts for the new draft, Sent for the send: one LIST each, not one per step.
-    expect(list).toHaveBeenCalledTimes(2);
+    // One LIST populates both Drafts and Sent on the connection.
+    expect(list).toHaveBeenCalledTimes(1);
     // Once before SMTP against a double send, once after it.
     expect(sentSearches).toHaveBeenCalledTimes(2);
   });
@@ -787,5 +787,76 @@ describe("drafts saved by other mail clients", () => {
     expect(sent).toMatchObject({ success: true, draft: { draftId: created.draft!.draftId } });
     expect(smtpSend).toHaveBeenCalledTimes(1);
     expect((await manager.listDrafts()).drafts).toEqual([]);
+  });
+
+  it("sends directly without writing to Drafts or searching Sent", async () => {
+    const fake = fakeImap();
+    const sentPayloads: string[] = [];
+    const manager = new ImapDraftManager(
+      managerOptions(fake.client, {
+        smtpSend: async (raw) => {
+          sentPayloads.push(raw.toString("utf8"));
+          return { success: true, messageId: "<direct@example.com>" };
+        },
+      })
+    );
+
+    const sent = await manager.sendDirect({
+      to: ["to@example.com"],
+      subject: "Direct",
+      body: "Straight out",
+    });
+
+    expect(sent.success).toBe(true);
+    expect(sent.sentMessageId).toBeTruthy();
+    expect(sent.warning).toBeUndefined();
+    expect(fake.boxes.get("Drafts")?.size).toBe(0);
+    expect(fake.boxes.get("Sent")?.size).toBe(1);
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]).toContain("Straight out");
+    expect(sentPayloads[0]).not.toContain("X-Icloud-Mail-Draft-Id");
+  });
+
+  it("edits and sends a managed draft in one pass without re-appending to Drafts", async () => {
+    const fake = fakeImap();
+    const appendSpy = vi.fn(fake.client.append);
+    fake.client.append = appendSpy;
+    const sentPayloads: string[] = [];
+    const manager = new ImapDraftManager(
+      managerOptions(fake.client, {
+        smtpSend: async (raw) => {
+          sentPayloads.push(raw.toString("utf8"));
+          return { success: true, messageId: "<edited@example.com>" };
+        },
+      })
+    );
+    const created = await manager.createDraft({
+      to: ["to@example.com"],
+      subject: "Draft",
+      body: "Original text",
+    });
+    appendSpy.mockClear();
+
+    const conflict = await manager.updateAndSendDraft(created.draft!.draftId, {
+      expectedRevision: "stale",
+      body: "Edited text",
+    });
+    expect(conflict.success).toBe(false);
+    expect(conflict.error).toMatch(/revision conflict/i);
+    expect(sentPayloads).toHaveLength(0);
+
+    const sent = await manager.updateAndSendDraft(created.draft!.draftId, {
+      expectedRevision: created.draft!.revision,
+      resolveContent: (current) => ({ body: `${current.body} + edited` }),
+    });
+    expect(sent.success).toBe(true);
+    expect(sent.warning).toBeUndefined();
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]).toContain("Original text + edited");
+    // Only Sent was appended; Drafts was never re-appended.
+    expect(appendSpy).toHaveBeenCalledTimes(1);
+    expect(appendSpy.mock.calls[0]?.[0]).toBe("Sent");
+    expect(fake.boxes.get("Drafts")?.size).toBe(0);
+    expect(fake.boxes.get("Sent")?.size).toBe(1);
   });
 });

@@ -57,7 +57,9 @@ export function loadContext(env: NodeJS.ProcessEnv, options: ContextOptions): Co
   }
   const seed = seedSettings(env, options.preferences);
   const store = options.settingsStore;
+  const SETTINGS_TTL_MS = 60_000;
   let settings = seed;
+  let refreshedAt = 0;
   function senderFor(selector?: string): string | undefined {
     return settings.addresses.find((x) => sameAddress(x, selector ?? settings.primaryAddress));
   }
@@ -126,14 +128,17 @@ export function loadContext(env: NodeJS.ProcessEnv, options: ContextOptions): Co
       return settings;
     },
     async refresh() {
+      if (refreshedAt && Date.now() - refreshedAt < SETTINGS_TTL_MS) return settings;
       const stored = await store.load();
       if (stored) settings = stored;
       else await store.save((settings = seed));
+      refreshedAt = Date.now();
       return settings;
     },
     async saveSettings(next) {
       await store.save(next);
       settings = next;
+      refreshedAt = Date.now();
     },
     drafts,
     imapDeps,
