@@ -908,19 +908,16 @@ export class Gmail {
     };
   }
 
-  async createDraft(
+  private async composeDraftOrSendInput(
     account: string,
     args: ComposeFields & {
-      /** One of the account's send-as addresses; by default the reply's or the account's. */
       from?: string;
       replyToMessageId?: string;
       replyAll?: boolean;
-      /** Quote the original below a reply; default true. */
       quote?: boolean;
-      /** Forward this message, its attachments included, below the body. */
       forwardOf?: string;
     }
-  ) {
+  ): Promise<{ input: ComposeInput; threadId?: string }> {
     const attachments = attachmentsFromInput(args.attachments);
     let input: ComposeInput;
     let threadId: string | undefined;
@@ -966,6 +963,23 @@ export class Gmail {
         attachments,
       };
     }
+    return { input, threadId };
+  }
+
+  async createDraft(
+    account: string,
+    args: ComposeFields & {
+      /** One of the account's send-as addresses; by default the reply's or the account's. */
+      from?: string;
+      replyToMessageId?: string;
+      replyAll?: boolean;
+      /** Quote the original below a reply; default true. */
+      quote?: boolean;
+      /** Forward this message, its attachments included, below the body. */
+      forwardOf?: string;
+    }
+  ) {
+    const { input, threadId } = await this.composeDraftOrSendInput(account, args);
     const draft = await this.upload(
       account,
       "POST",
@@ -974,6 +988,28 @@ export class Gmail {
       await composeMime(input)
     );
     return this.draftResult(account, draft);
+  }
+
+  /** Compose and send directly via messages/send without saving a draft first. */
+  async sendDirect(
+    account: string,
+    args: ComposeFields & {
+      from?: string;
+      replyToMessageId?: string;
+      replyAll?: boolean;
+      quote?: boolean;
+      forwardOf?: string;
+    }
+  ) {
+    const { input, threadId } = await this.composeDraftOrSendInput(account, args);
+    const message = await this.upload(
+      account,
+      "POST",
+      "messages/send",
+      threadId ? { threadId } : {},
+      await composeMime(input)
+    );
+    return this.sent(account, message);
   }
 
   private draftResult(account: string, draft: { id: string; message: GmailMessage }) {

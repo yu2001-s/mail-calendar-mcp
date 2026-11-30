@@ -1227,42 +1227,35 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     return signatureFor(icloud?.settings ?? { signatures: {} }, address);
   }
 
-  async function createIcloudDraft(args: any) {
+  async function buildIcloudComposeInput(args: any, files: any[] | undefined) {
     const ctx = needIcloud();
     const from = icloudSender(args.from);
     const sign = <T extends { body?: string; htmlBody?: string | null }>(mail: T) =>
       signed(mail, from, args.includeSignature);
     if (args.replyTo) {
       checkIcloudId(args.replyTo);
-      // Attachments are read first, so a bad upload fails before the draft exists.
-      return icloudFiles(args.attachments, async (files) => {
-        const reply = icloudDraftResult(
-          await ctx.drafts.createReplyDraft(
-            sign({
-              originalMessageId: args.replyTo,
-              from,
-              body: args.body ?? (args.htmlBody ? htmlToText(args.htmlBody) : ""),
-              replyAll: args.replyAll ?? false,
-              quoteOriginal: args.quoteOriginal ?? true,
-            }) as any
-          )
-        );
-        const extra = {
-          ...(args.to?.length && { to: args.to }),
-          ...(args.cc?.length && { cc: args.cc }),
-          ...(args.bcc?.length && { bcc: args.bcc }),
-          ...(args.subject && { subject: args.subject }),
-          ...(args.htmlBody && { htmlBody: sign({ htmlBody: args.htmlBody }).htmlBody }),
-          ...(files?.length && { attachmentsToAdd: files }),
-        };
-        if (!Object.keys(extra).length) return reply;
-        return icloudDraftResult(
-          await ctx.drafts.updateDraft(reply.draftId, {
-            expectedRevision: reply.revision,
-            ...extra,
-          })
-        );
-      });
+      const preview = await ctx.drafts.previewReply(
+        sign({
+          originalMessageId: args.replyTo,
+          from,
+          body: args.body ?? (args.htmlBody ? htmlToText(args.htmlBody) : ""),
+          replyAll: args.replyAll ?? false,
+          quoteOriginal: args.quoteOriginal ?? true,
+        }) as any
+      );
+      if (!preview.success || !preview.reply) {
+        throw new Error(preview.error ?? "Could not prepare reply.");
+      }
+      return {
+        ...preview.reply,
+        from,
+        ...(args.to?.length && { to: args.to }),
+        ...(args.cc?.length && { cc: args.cc }),
+        ...(args.bcc?.length && { bcc: args.bcc }),
+        ...(args.subject && { subject: args.subject }),
+        ...(args.htmlBody && { htmlBody: sign({ htmlBody: args.htmlBody }).htmlBody ?? undefined }),
+        ...(files?.length && { attachments: files }),
+      };
     }
     // The signature belongs to the new text, above a forwarded message.
     const content = sign({ body: args.body ?? "", htmlBody: args.htmlBody });
@@ -1272,19 +1265,22 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           htmlBody: content.htmlBody ?? undefined,
         })
       : undefined;
+    return {
+      from,
+      to: args.to ?? [],
+      cc: args.cc,
+      bcc: args.bcc,
+      subject: args.subject || forward?.subject || "",
+      body: forward?.body ?? content.body ?? "",
+      htmlBody: (forward ? forward.htmlBody : content.htmlBody) ?? undefined,
+      attachments: [...(forward?.files ?? []), ...(files ?? [])],
+    };
+  }
+
+  async function createIcloudDraft(args: any) {
+    const ctx = needIcloud();
     return icloudFiles(args.attachments, async (files) =>
-      icloudDraftResult(
-        await ctx.drafts.createDraft({
-          from,
-          to: args.to ?? [],
-          cc: args.cc,
-          bcc: args.bcc,
-          subject: args.subject || forward?.subject || "",
-          body: forward?.body ?? content.body ?? "",
-          htmlBody: (forward ? forward.htmlBody : content.htmlBody) ?? undefined,
-          attachments: [...(forward?.files ?? []), ...(files ?? [])],
-        })
-      )
+      icloudDraftResult(await ctx.drafts.createDraft(await buildIcloudComposeInput(args, files)))
     );
   }
 
@@ -1408,23 +1404,22 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       }
       const ctx = needIcloud();
       const from = args.from ? icloudSender(args.from) : undefined;
-      let content: { body?: string; htmlBody?: string | null } = {};
-      if (hasBody) {
-        const current = await ctx.drafts.getDraft(args.draftId);
-        if (!current.success || !current.draft) return icloudDraftResult(current);
-        const signer = from ?? addressesIn(current.draft.from)[0] ?? current.draft.from;
-        const next = signed(
-          { body: args.body, htmlBody: args.htmlBody },
-          signer,
-          args.includeSignature
-        );
-        // Body and HTML stay in step, and the quoted original stays below.
-        content = editedContent(
-          current.draft,
-          { body: next.body, htmlBody: next.htmlBody || undefined },
-          args.quoteOriginal
-        );
-      }
+      const resolveContent = hasBody
+        ? (current: Draft) => {
+            const signer = from ?? addressesIn(current.from)[0] ?? current.from;
+            const next = signed(
+              { body: args.body, htmlBody: args.htmlBody },
+              signer,
+              args.includeSignature
+            );
+            // Body and HTML stay in step, and the quoted original stays below.
+            return editedContent(
+              current,
+              { body: next.body, htmlBody: next.htmlBody || undefined },
+              args.quoteOriginal
+            );
+          }
+        : undefined;
       return icloudFiles(args.attachmentsToAdd, async (files) =>
         icloudDraftResult(
           await ctx.drafts.updateDraft(args.draftId, {
@@ -1434,7 +1429,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
             cc: args.cc,
             bcc: args.bcc,
             subject: args.subject,
-            ...content,
+            resolveContent,
             attachmentsToAdd: files,
             attachmentNamesToRemove: args.attachmentNamesToRemove,
           })
@@ -1519,10 +1514,21 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
 
   tool(
     "mail_send",
-    `Send a draft exactly as saved, from its own account, and keep a copy in Sent. Needs the draft's current revision. Returns the sent message's ID, its Message-ID header and when it went. For several drafts give drafts, up to ${MAX_BATCH}, sent in order over one login: each gets its own result, a draft that is refused does not stop the rest, and 10 s after the last send the inbox is checked for bounces (bouncesCheckedAt; later ones arrive as mail from mailer-daemon). Never resend after an uncertain outcome: check Sent first.`,
+    `Send a draft as saved (or with inline edits) from its own account, and keep a copy in Sent. Needs the draft's current revision. Returns the sent message's ID, its Message-ID header and when it went. For several drafts give drafts, up to ${MAX_BATCH}, sent in order over one login: each gets its own result, a draft that is refused does not stop the rest, and 10 s after the last send the inbox is checked for bounces (bouncesCheckedAt; later ones arrive as mail from mailer-daemon). Never resend after an uncertain outcome: check Sent first.`,
     {
       draftId: draftId().optional(),
       revision: z.string().min(1).optional().describe("The draft's current revision."),
+      from: z.string().email().optional().describe("Another sending address of the same account."),
+      ...composeFields(),
+      attachmentsToAdd: attachments(),
+      attachmentNamesToRemove: z.array(z.string()).max(20).optional(),
+      includeSignature: includeSignature(),
+      quoteOriginal: z
+        .boolean()
+        .optional()
+        .describe(
+          "Keep the quoted original or forwarded message below a new body; default true. false drops it."
+        ),
       drafts: z
         .array(
           z.object({
@@ -1537,16 +1543,205 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     },
     "write",
     async (args) => {
+      const hasEdits =
+        args.from !== undefined ||
+        args.to !== undefined ||
+        args.cc !== undefined ||
+        args.bcc !== undefined ||
+        args.subject !== undefined ||
+        args.body !== undefined ||
+        args.htmlBody !== undefined ||
+        Boolean(args.attachmentsToAdd?.length) ||
+        Boolean(args.attachmentNamesToRemove?.length);
       if (args.drafts) {
-        if (args.draftId || args.revision) {
+        if (args.draftId || args.revision || hasEdits) {
           throw new Error("Give drafts, or one draftId and revision, not both.");
         }
         return sendBatch(args.drafts);
       }
       if (!args.draftId || !args.revision) throw new Error("Give draftId and revision, or drafts.");
+      if (hasEdits) return updateAndSendOne(args);
       return sendOne(args.draftId, args.revision);
     }
   );
+
+  tool(
+    "mail_send_direct",
+    "Compose and send an email directly without saving a draft first: a new message, a reply (replyTo) or a forward (forward). Saved signatures are added and a copy is kept in Sent. Only call when the owner has already asked to send.",
+    {
+      ...draftFields(),
+    },
+    "write",
+    async (args) => {
+      if (args.replyTo && args.forward) throw new Error("Give replyTo or forward, not both.");
+      const source: string | undefined = args.replyTo ?? args.forward;
+      const account = source ? await accountOf(source) : await senderAccount(args.from);
+      if (source && args.from && !(await sendsAs(account, args.from))) {
+        throw new Error(`${args.from} cannot send from ${account.name}, where the original is.`);
+      }
+      if (!source && !args.to?.length && !args.cc?.length && !args.bcc?.length) {
+        throw new Error("Give at least one recipient.");
+      }
+      if (account.kind === "gmail") {
+        const { gmail } = needGmail();
+        const signer = args.from ?? (await gmailDefaultAddress(account.name));
+        const content = signed(
+          { body: args.body, htmlBody: args.htmlBody },
+          signer,
+          args.includeSignature
+        );
+        const replyTo = args.replyTo
+          ? await gmailReplyTarget(account.name, args.replyTo)
+          : undefined;
+        const forwardOf = args.forward ? parseGmailId(args.forward)!.id : undefined;
+        const sent = await gmailFiles(args.attachments, (files) =>
+          gmail.sendDirect(account.name, {
+            from: args.from,
+            to: args.to,
+            cc: args.cc,
+            bcc: args.bcc,
+            subject: args.subject,
+            body: content.body,
+            htmlBody: content.htmlBody ?? undefined,
+            attachments: files,
+            replyToMessageId: replyTo,
+            replyAll: args.replyAll,
+            quote: args.quoteOriginal ?? true,
+            forwardOf,
+          })
+        );
+        const { headers, date } = await gmail
+          .messageHeaders(account.name, sent.id, ["Message-ID", "To", "Cc", "Bcc", "Subject"])
+          .catch(() => ({ headers: {} as Record<string, string>, date: undefined }));
+        const list = (name: string) => displayAddresses(splitAddresses(headers[name] ?? null));
+        return {
+          sent: true as const,
+          account: account.name,
+          id: gmailId("message", account.name, sent.id),
+          threadId: gmailId("thread", account.name, sent.threadId),
+          viewUrl: sent.viewUrl,
+          ...(headers["Message-ID"] && { messageId: headers["Message-ID"] }),
+          ...(date && { sentAt: date }),
+          ...(headers.To && { to: list("To") }),
+          ...(headers.Cc && { cc: list("Cc") }),
+          ...(headers.Bcc && { bcc: list("Bcc") }),
+          ...(headers.Subject !== undefined && { subject: headers.Subject }),
+        };
+      }
+      const ctx = needIcloud();
+      const result = await icloudFiles(args.attachments, async (files) =>
+        ctx.drafts.sendDirect(await buildIcloudComposeInput(args, files))
+      );
+      if (!result.success) {
+        throw new SendFailure(result.error ?? "The message was not sent.", result.uncertain);
+      }
+      const draft = result.draft;
+      return {
+        sent: true as const,
+        account: ctx.account,
+        ...(result.sentMessageId && { id: result.sentMessageId }),
+        ...(result.messageId && { messageId: result.messageId }),
+        ...(result.sentAt && { sentAt: result.sentAt }),
+        ...(draft && { to: displayAddresses(draft.to) }),
+        ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
+        ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
+        ...(draft && { subject: draft.subject }),
+        ...(result.warning && { warning: result.warning }),
+      };
+    }
+  );
+
+  async function updateAndSendOne(args: any): Promise<SentRow> {
+    const account = await accountOf(args.draftId);
+    if (args.from && !(await sendsAs(account, args.from))) {
+      throw new Error(`${args.from} cannot send from ${account.name}.`);
+    }
+    const hasBody = args.body !== undefined || Boolean(args.htmlBody);
+    if (account.kind === "gmail") {
+      const { gmail } = needGmail();
+      const { draft } = await checkedGmailDraft(args.draftId, args.revision);
+      const signer =
+        args.from ??
+        addressesIn(
+          String(
+            ((await gmail.getDraft(account.name, draft, "METADATA_ONLY")) as { sender?: string })
+              .sender ?? ""
+          )
+        )[0] ??
+        account.name;
+      const content: { body?: string; htmlBody?: string | null } = hasBody
+        ? signed({ body: args.body, htmlBody: args.htmlBody }, signer, args.includeSignature)
+        : {};
+      await gmailFiles(args.attachmentsToAdd, (files) =>
+        gmail.updateDraft(account.name, draft, {
+          from: args.from,
+          to: args.to,
+          cc: args.cc,
+          bcc: args.bcc,
+          subject: args.subject,
+          ...content,
+          htmlBody: content.htmlBody ?? undefined,
+          attachmentsToAdd: files,
+          attachmentNamesToRemove: args.attachmentNamesToRemove,
+          keepQuoted: args.quoteOriginal,
+        })
+      );
+      const nextRevision = await gmail.draftRevision(account.name, draft);
+      return sendOne(args.draftId, nextRevision);
+    }
+    if (!args.draftId.startsWith("apple-draft:")) {
+      throw new Error(
+        "This draft was saved by another mail app: send or delete it here, or edit it there."
+      );
+    }
+    const ctx = needIcloud();
+    const from = args.from ? icloudSender(args.from) : undefined;
+    const resolveContent = hasBody
+      ? (current: Draft) => {
+          const signer = from ?? addressesIn(current.from)[0] ?? current.from;
+          const next = signed(
+            { body: args.body, htmlBody: args.htmlBody },
+            signer,
+            args.includeSignature
+          );
+          return editedContent(
+            current,
+            { body: next.body, htmlBody: next.htmlBody || undefined },
+            args.quoteOriginal
+          );
+        }
+      : undefined;
+    const result = await icloudFiles(args.attachmentsToAdd, (files) =>
+      ctx.drafts.updateAndSendDraft(args.draftId, {
+        expectedRevision: args.revision,
+        from,
+        to: args.to,
+        cc: args.cc,
+        bcc: args.bcc,
+        subject: args.subject,
+        resolveContent,
+        attachmentsToAdd: files,
+        attachmentNamesToRemove: args.attachmentNamesToRemove,
+      })
+    );
+    if (!result.success) {
+      throw new SendFailure(result.error ?? "The draft was not sent.", result.uncertain);
+    }
+    const draft = result.draft;
+    return {
+      draftId: args.draftId,
+      sent: true,
+      account: ctx.account,
+      ...(result.sentMessageId && { id: result.sentMessageId }),
+      ...(result.messageId && { messageId: result.messageId }),
+      ...(result.sentAt && { sentAt: result.sentAt }),
+      ...(draft && { to: displayAddresses(draft.to) }),
+      ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
+      ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
+      ...(draft && { subject: draft.subject }),
+      ...(result.warning && { warning: result.warning }),
+    };
+  }
 
   /** A send that failed; `uncertain` when the message may still have gone. */
   class SendFailure extends Error {
