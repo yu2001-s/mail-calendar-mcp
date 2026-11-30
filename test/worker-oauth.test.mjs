@@ -224,14 +224,15 @@ test("worker requires OAuth, gates approval on the owner password, and serves th
       await rpc(tokens.access_token, { jsonrpc: "2.0", id: 2, method: "tools/list" })
     ).json();
     const names = listed.result.tools.map((tool) => tool.name);
-    // 13 mail_* tools for every account, 3 mail_listen_* webhooks, 8 Calendar,
+    // 14 mail_* tools for every account, 3 mail_listen_* webhooks, 8 Calendar,
     // list_accounts, set_account_nickname, create_attachment_upload and contacts_sync.
-    assert.equal(names.length, 28, names.join(", "));
+    assert.equal(names.length, 29, names.join(", "));
     for (const name of [
       "create_attachment_upload",
       "mail_search",
       "mail_create_draft",
       "mail_send",
+      "mail_send_direct",
       "mail_settings",
       "calendar_list_events",
       "list_accounts",
@@ -242,7 +243,7 @@ test("worker requires OAuth, gates approval on the owner password, and serves th
     ]) {
       assert(names.includes(name), `${name} is listed`);
     }
-    assert.equal(names.filter((name) => name.startsWith("mail_")).length, 16);
+    assert.equal(names.filter((name) => name.startsWith("mail_")).length, 17);
     assert(!names.some((name) => name.startsWith("gmail_")), "Gmail is served by mail_* tools");
     assert.equal(names.filter((name) => name.startsWith("calendar_")).length, 8);
     for (const tool of listed.result.tools) {

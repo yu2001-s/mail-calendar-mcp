@@ -160,6 +160,57 @@ describe("Calendar", () => {
     ]);
   });
 
+  it("stores, reads and clears privateNote via extendedProperties.private", async () => {
+    const { calendar, calls } = fake((_m, _u, body) => ({ id: "e1", ...body }));
+    const created = await calendar.createEvent(
+      "a@gmail.com",
+      "primary",
+      {
+        summary: "Hospital demo",
+        start: "2026-12-01T14:00:00+08:00",
+        privateNote: "Tentative from LINE chat",
+      },
+      "none"
+    );
+    expect(calls[0].body.extendedProperties).toEqual({
+      private: { privateNote: "Tentative from LINE chat" },
+    });
+    expect(created.privateNote).toBe("Tentative from LINE chat");
+
+    await calendar.createEvent(
+      "a@gmail.com",
+      "primary",
+      { summary: "Empty note", start: "2026-12-01T15:00:00+08:00", privateNote: "" },
+      "none"
+    );
+    expect(calls[1].body.extendedProperties).toBeUndefined();
+
+    const stored = {
+      id: "e1",
+      summary: "Hospital demo",
+      start: { dateTime: "2026-12-01T14:00:00+08:00" },
+      end: { dateTime: "2026-12-01T15:00:00+08:00" },
+      extendedProperties: { private: { privateNote: "Old note", other: "keep" } },
+    };
+    const upd = fake((method, _u, body) => (method === "GET" ? stored : { ...stored, ...body }));
+    await upd.calendar.updateEvent(
+      "a@gmail.com",
+      "primary",
+      "e1",
+      { privateNote: "Updated note" },
+      "none"
+    );
+    expect(upd.calls.find((c) => c.method === "PATCH")!.body).toEqual({
+      extendedProperties: { private: { privateNote: "Updated note" } },
+    });
+
+    const clr = fake((method, _u, body) => (method === "GET" ? stored : { ...stored, ...body }));
+    await clr.calendar.updateEvent("a@gmail.com", "primary", "e1", { privateNote: "" }, "none");
+    expect(clr.calls.find((c) => c.method === "PATCH")!.body).toEqual({
+      extendedProperties: { private: { privateNote: null } },
+    });
+  });
+
   it("turns an all-day event into a timed one and back, clearing the other kind of time", async () => {
     const allDay = { id: "e1", start: { date: "2026-11-26" }, end: { date: "2026-11-27" } };
     const { calendar, calls } = fake((method, _u, body) =>
