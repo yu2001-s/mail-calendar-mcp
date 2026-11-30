@@ -13,6 +13,7 @@ export type SendUpdates = "all" | "externalOnly" | "none";
 export interface EventInput {
   summary?: string;
   description?: string;
+  privateNote?: string;
   location?: string;
   start?: string;
   end?: string;
@@ -148,6 +149,8 @@ function offsetOf(value: string): number {
 export function eventView(account: string, calendarId: string, event: any, timeZone?: string) {
   const self = event.attendees?.find((attendee: any) => attendee.self);
   const description: string | undefined = event.description;
+  const privateNote: string | undefined =
+    event.extendedProperties?.private?.privateNote || undefined;
   return {
     account,
     calendarId,
@@ -158,6 +161,7 @@ export function eventView(account: string, calendarId: string, event: any, timeZ
       description: description.slice(0, MAX_DESCRIPTION_CHARS),
       ...(description.length > MAX_DESCRIPTION_CHARS && { descriptionTruncated: true }),
     }),
+    ...(privateNote && { privateNote }),
     location: event.location,
     start: inZone(event.start?.dateTime, timeZone ?? event.start?.timeZone) ?? event.start?.date,
     end: inZone(event.end?.dateTime, timeZone ?? event.end?.timeZone) ?? event.end?.date,
@@ -361,6 +365,13 @@ export class Calendar {
     const body: Record<string, unknown> = {};
     if (input.summary !== undefined) body.summary = input.summary;
     if (input.description !== undefined) body.description = input.description;
+    if (input.privateNote !== undefined) {
+      if (input.privateNote) {
+        body.extendedProperties = { private: { privateNote: input.privateNote } };
+      } else if (current) {
+        body.extendedProperties = { private: { privateNote: null } };
+      }
+    }
     if (input.location !== undefined) body.location = input.location;
     // A PATCH merges start and end into the stored ones, so moving between all-day and timed
     // must clear the other kind of time, or Google refuses an event with both.

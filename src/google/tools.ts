@@ -100,7 +100,7 @@ export function registerGoogleTools(server: McpServer, accounts: GoogleAccounts)
       .optional()
       .describe("Who Google emails about the change. Default all.");
   const eventFields = {
-    summary: z.string().max(1024).optional().describe("Title."),
+    summary: z.string().max(1024).optional().describe("Title (visible to all guests)."),
     start: z
       .string()
       .optional()
@@ -114,7 +114,20 @@ export function registerGoogleTools(server: McpServer, accounts: GoogleAccounts)
         "Same form as start. Defaults to one hour after start, or one day for all-day events. An all-day end date is exclusive."
       ),
     timeZone: z.string().optional().describe("IANA time zone, e.g. Asia/Taipei."),
-    description: z.string().max(8000).optional(),
+    description: z
+      .string()
+      .max(8000)
+      .optional()
+      .describe(
+        "Event description (visible to all guests and emailed in invitations; use privateNote for internal notes)."
+      ),
+    privateNote: z
+      .string()
+      .max(1024)
+      .optional()
+      .describe(
+        "Private note stored in extendedProperties.private. Invisible to guests (and not shown in Google Calendar UI; readable via API). Empty string clears it."
+      ),
     location: z.string().max(1024).optional(),
     attendees: z
       .array(z.string().email())
