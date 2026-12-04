@@ -47,6 +47,8 @@ function googleConfig(env: Env): GoogleClientConfig {
   return { clientId: env.GOOGLE_CLIENT_ID!, clientSecret: env.GOOGLE_CLIENT_SECRET! };
 }
 
+const edgeGoogleCache = new WeakMap<object, { key: string; accounts: GoogleAccounts }>();
+
 /** Linked Google accounts backed by the Worker's KV, or undefined when Google is not set up. */
 export function googleAccountsFor(env: Env, origin?: string, fetchImpl?: Fetch) {
   if (googleSetupProblem(env)) return undefined;
@@ -57,6 +59,31 @@ export function googleAccountsFor(env: Env, origin?: string, fetchImpl?: Fetch) 
     manageUrl: origin ? `${origin}/accounts` : undefined,
     fetch: fetchImpl,
   });
+}
+
+/**
+ * Isolate-cached GoogleAccounts for edge Worker MCP calls, reusing access
+ * tokens, account lists, Gmail labels/sendAs, and Calendar lists across requests.
+ */
+export function edgeGoogleAccounts(env: Env, origin?: string): GoogleAccounts | undefined {
+  if (googleSetupProblem(env) || !env.OAUTH_KV) return undefined;
+  const cacheKey = JSON.stringify([
+    env.GOOGLE_CLIENT_ID ?? "",
+    env.GOOGLE_CLIENT_SECRET ?? "",
+    env.CONNECTOR_SECRET_KEY ?? "",
+  ]);
+  const existing = edgeGoogleCache.get(env.OAUTH_KV);
+  if (existing && existing.key === cacheKey) {
+    existing.accounts.manageUrl = origin ? `${origin}/accounts` : "/accounts";
+    return existing.accounts;
+  }
+  const accounts = googleAccountsFor(env, origin);
+  if (accounts) edgeGoogleCache.set(env.OAUTH_KV, { key: cacheKey, accounts });
+  return accounts;
+}
+
+export function invalidateEdgeGoogleAccounts(env: Env): void {
+  if (env.OAUTH_KV) edgeGoogleCache.get(env.OAUTH_KV)?.accounts.invalidateAccountsCache();
 }
 
 function html(body: string, status = 200, headers = new Headers()): Response {
@@ -186,6 +213,7 @@ export async function handleAccounts(request: Request, env: Env): Promise<Respon
         codeVerifier: link.verifier,
       });
       await google.link(tokens);
+      invalidateEdgeGoogleAccounts(env);
       const [summary] = (await google.summaries()).filter((item) => item.email === tokens.email);
       const missing = (["gmail", "calendar"] as const).filter(
         (service) => !summary?.services.includes(service)
@@ -253,6 +281,7 @@ export async function handleAccounts(request: Request, env: Env): Promise<Respon
     const email = String(form.get("email") ?? "");
     try {
       const updated = await google.setNickname(email, String(form.get("nickname") ?? ""));
+      invalidateEdgeGoogleAccounts(env);
       return listPage(google, current, {
         ok: true,
         text: updated.nickname
@@ -269,6 +298,7 @@ export async function handleAccounts(request: Request, env: Env): Promise<Respon
   if (action === "remove") {
     const email = String(form.get("email") ?? "");
     const removed = await google.unlink(email);
+    invalidateEdgeGoogleAccounts(env);
     return listPage(google, current, {
       ok: removed,
       text: removed ? `Removed ${email} and revoked its access.` : `${email} is not linked.`,

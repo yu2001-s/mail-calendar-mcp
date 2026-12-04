@@ -406,4 +406,39 @@ describe("Calendar", () => {
       { start: "2026-10-08T03:00:00+00:00", end: "2026-10-08T05:00:00+00:00", minutes: 120 },
     ]);
   });
+
+  it("caches shownCalendars across listEvents calls and skips GET on simple updateEvent", async () => {
+    let listCalls = 0;
+    const { calendar, calls } = fake((method, url, body) => {
+      if (url.includes("calendarList")) {
+        listCalls++;
+        return { items: [{ id: "a@gmail.com", primary: true, selected: true }] };
+      }
+      if (url.includes("/events?")) return { items: [] };
+      return { id: "e1", ...body };
+    });
+    await calendar.listEvents(["a@gmail.com"], {
+      timeMin: "2026-10-08T00:00:00+08:00",
+      timeMax: "2026-10-09T00:00:00+08:00",
+    });
+    await calendar.listEvents(["a@gmail.com"], {
+      timeMin: "2026-10-09T00:00:00+08:00",
+      timeMax: "2026-10-10T00:00:00+08:00",
+    });
+    expect(listCalls).toBe(1);
+
+    calls.length = 0;
+    await calendar.updateEvent(
+      "a@gmail.com",
+      "primary",
+      "e1",
+      {
+        summary: "Renamed",
+        start: "2026-10-08T10:00:00+08:00",
+        end: "2026-10-08T11:00:00+08:00",
+      },
+      "none"
+    );
+    expect(calls.map((c) => c.method)).toEqual(["PATCH"]);
+  });
 });

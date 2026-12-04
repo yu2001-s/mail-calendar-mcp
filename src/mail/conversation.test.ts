@@ -28,6 +28,8 @@ const boxes = [
 /** An IMAP client over a few folders that answers the searches findConversation sends. */
 function fakeClient(messages: FakeMessage[]) {
   const searched: string[] = [];
+  const locks: string[] = [];
+  let listCalls = 0;
   let open = "";
   const header = (message: FakeMessage, name: string) =>
     ({
@@ -57,10 +59,12 @@ function fakeClient(messages: FakeMessage[]) {
     });
   const client = {
     async list() {
+      listCalls++;
       return boxes;
     },
     async getMailboxLock(path: string) {
       open = path;
+      locks.push(path);
       return { release: () => (open = "") };
     },
     async search(query: Record<string, any>) {
@@ -85,7 +89,7 @@ function fakeClient(messages: FakeMessage[]) {
       }
     },
   };
-  return { client: client as any, searched };
+  return { client: client as any, searched, locks, listCalls: () => listCalls };
 }
 
 const isOwn = (address: string) => address === ME;
@@ -147,6 +151,28 @@ describe("findConversation", () => {
     await expect(
       findConversation(fakeClient([]).client, { path: "INBOX", uid: 1 }, isOwn)
     ).rejects.toThrow(/no longer in "INBOX"/);
+  });
+
+  it("uses one lock per folder per round and skips LIST when mailboxes are provided", async () => {
+    const { client, locks, listCalls } = fakeClient([
+      { path: "INBOX", uid: 1, day: 1, messageId: "<a@x>", subject: "Plan", from: HIM, to: ME },
+      {
+        path: "Sent Messages",
+        uid: 2,
+        day: 2,
+        messageId: "<b@me>",
+        inReplyTo: "<a@x>",
+        references: "<a@x>",
+        subject: "Re: Plan",
+        from: ME,
+        to: HIM,
+      },
+    ]);
+    const found = await findConversation(client, { path: "INBOX", uid: 1 }, isOwn, boxes);
+    expect(found.messages).toHaveLength(2);
+    expect(listCalls()).toBe(0);
+    // 1 lock for seed fetch + 3 locks in round 0 + 3 locks in round 1 (never 2 locks per folder per round).
+    expect(locks.length).toBe(7);
   });
 });
 

@@ -59,6 +59,8 @@ export async function createConnectorServer(
     mailListeners?: MailWatcher;
     /** The OAuth grant behind this request; webhooks it sets end with it. */
     mailListenGrant?: string;
+    /** Skip building instructions (and reading KV for them) on non-initialize calls. */
+    skipInstructions?: boolean;
   } = {}
 ): Promise<McpServer> {
   const { icloud, google, contacts } = services;
@@ -70,15 +72,17 @@ export async function createConnectorServer(
     });
   const mailListeners = icloud ? options.mailListeners : undefined;
   const uploads = icloud || google ? options.uploads : undefined;
-  const instructions = connectorInstructions({
-    mail: icloud || google ? { primaryAddress: icloud?.settings.primaryAddress } : undefined,
-    google: google && {
-      linked: await google.summaries().catch(() => []),
-      manageUrl: google.manageUrl,
-    },
-    mailListeners: !!mailListeners,
-    uploads: !!uploads,
-  });
+  const instructions = options.skipInstructions
+    ? undefined
+    : connectorInstructions({
+        mail: icloud || google ? { primaryAddress: icloud?.settings.primaryAddress } : undefined,
+        google: google && {
+          linked: await google.summaries().catch(() => []),
+          manageUrl: google.manageUrl,
+        },
+        mailListeners: !!mailListeners,
+        uploads: !!uploads,
+      });
   const server = new McpServer(
     {
       name: CONNECTOR_NAME,
@@ -87,7 +91,7 @@ export async function createConnectorServer(
       version: CONNECTOR_VERSION,
       ...(options.websiteUrl && { websiteUrl: options.websiteUrl }),
     },
-    { instructions }
+    instructions ? { instructions } : undefined
   );
   if (icloud || google) registerMailTools(server, { icloud, google, gmail, uploads });
   if (google) registerGoogleTools(server, google);

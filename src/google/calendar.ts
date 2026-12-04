@@ -7,6 +7,24 @@ import type { GoogleAccounts } from "./accounts.js";
 const API = "https://www.googleapis.com/calendar/v3";
 const BATCH = "https://www.googleapis.com/batch/calendar/v3";
 const MAX_DESCRIPTION_CHARS = 8000;
+const CALENDAR_LIST_TTL_MS = 10 * 60 * 1000;
+
+interface CalendarEntry {
+  account: string;
+  id: string;
+  summary: string;
+  primary: boolean;
+  accessRole: string;
+  timeZone?: string;
+  selected: boolean;
+  hidden?: boolean;
+}
+
+const calendarListCaches = new WeakMap<
+  GoogleAccounts,
+  Map<string, { at: number; calendars: CalendarEntry[] }>
+>();
+const calendarListInFlight = new WeakMap<GoogleAccounts, Map<string, Promise<CalendarEntry[]>>>();
 
 export type SendUpdates = "all" | "externalOnly" | "none";
 
@@ -237,29 +255,63 @@ export class Calendar {
     return `calendars/${encodeURIComponent(calendarId)}`;
   }
 
-  async listCalendars(account: string) {
-    const data = await this.accounts.request(
-      account,
-      this.url("users/me/calendarList", { maxResults: 250 })
-    );
-    return (data.items ?? []).map((item: any) => ({
-      account,
-      id: item.id,
-      summary: item.summaryOverride ?? item.summary,
-      primary: Boolean(item.primary),
-      accessRole: item.accessRole,
-      timeZone: item.timeZone,
-      selected: Boolean(item.selected),
-      ...(item.hidden && { hidden: true }),
-    }));
+  private listCache(): Map<string, { at: number; calendars: CalendarEntry[] }> {
+    let cache = calendarListCaches.get(this.accounts);
+    if (!cache) {
+      cache = new Map();
+      calendarListCaches.set(this.accounts, cache);
+    }
+    return cache;
   }
 
-  /** Calendars shown in the user's Google Calendar, plus the primary one. */
+  private inFlight(): Map<string, Promise<CalendarEntry[]>> {
+    let map = calendarListInFlight.get(this.accounts);
+    if (!map) {
+      map = new Map();
+      calendarListInFlight.set(this.accounts, map);
+    }
+    return map;
+  }
+
+  async listCalendars(account: string, useCache = false): Promise<CalendarEntry[]> {
+    const cache = this.listCache();
+    if (useCache) {
+      const cached = cache.get(account);
+      if (cached && Date.now() - cached.at < CALENDAR_LIST_TTL_MS) return cached.calendars;
+      const pending = this.inFlight().get(account);
+      if (pending) return pending;
+    }
+    const fetchList = this.accounts
+      .request(account, this.url("users/me/calendarList", { maxResults: 250 }))
+      .then((data) => {
+        const calendars: CalendarEntry[] = (data.items ?? []).map((item: any) => ({
+          account,
+          id: item.id,
+          summary: item.summaryOverride ?? item.summary,
+          primary: Boolean(item.primary),
+          accessRole: item.accessRole,
+          timeZone: item.timeZone,
+          selected: Boolean(item.selected),
+          ...(item.hidden && { hidden: true }),
+        }));
+        cache.set(account, { at: Date.now(), calendars });
+        return calendars;
+      });
+    const inFlight = this.inFlight();
+    inFlight.set(account, fetchList);
+    try {
+      return await fetchList;
+    } finally {
+      if (inFlight.get(account) === fetchList) inFlight.delete(account);
+    }
+  }
+
+  /** Calendars shown in the user's Google Calendar, plus the primary one (cached 10 min). */
   private async shownCalendars(
     account: string
   ): Promise<Array<{ id: string; accessRole: string }>> {
-    const calendars = await this.listCalendars(account);
-    return calendars.filter((item: any) => item.primary || (item.selected && !item.hidden));
+    const calendars = await this.listCalendars(account, true);
+    return calendars.filter((item) => item.primary || (item.selected && !item.hidden));
   }
 
   async listEvents(
@@ -361,14 +413,14 @@ export class Calendar {
     return eventView(account, calendarId, event);
   }
 
-  private eventBody(input: EventInput, current?: any) {
+  private eventBody(input: EventInput, current?: any, isUpdate = Boolean(current)) {
     const body: Record<string, unknown> = {};
     if (input.summary !== undefined) body.summary = input.summary;
     if (input.description !== undefined) body.description = input.description;
     if (input.privateNote !== undefined) {
       if (input.privateNote) {
         body.extendedProperties = { private: { privateNote: input.privateNote } };
-      } else if (current) {
+      } else if (isUpdate) {
         body.extendedProperties = { private: { privateNote: null } };
       }
     }
@@ -376,7 +428,7 @@ export class Calendar {
     // A PATCH merges start and end into the stored ones, so moving between all-day and timed
     // must clear the other kind of time, or Google refuses an event with both.
     const replacing = (time: GoogleTime) =>
-      !current
+      !isUpdate
         ? time
         : time.date
           ? { ...time, dateTime: null, timeZone: null }
@@ -467,8 +519,15 @@ export class Calendar {
     sendUpdates: SendUpdates
   ) {
     const path = `${this.calendarPath(calendarId)}/events/${encodeURIComponent(eventId)}`;
-    const current = await this.accounts.request(account, this.url(path));
-    const body = this.eventBody(input, current);
+    const needsCurrent =
+      Boolean(input.start && !input.end) ||
+      Boolean(!input.start && input.end) ||
+      input.attendees !== undefined ||
+      input.optionalAttendees !== undefined ||
+      Boolean(input.addAttendees?.length) ||
+      Boolean(input.removeAttendees?.length);
+    const current = needsCurrent ? await this.accounts.request(account, this.url(path)) : undefined;
+    const body = this.eventBody(input, current, true);
     if (input.addAttendees?.length || input.removeAttendees?.length) {
       const removed = new Set((input.removeAttendees ?? []).map((email) => email.toLowerCase()));
       const base: any[] = (body.attendees as any[]) ?? current.attendees ?? [];

@@ -247,9 +247,13 @@ function fakeIcloud() {
   const reports = new Map<number, string>();
   const searches: Array<[string, unknown]> = [];
   const previews: string[] = [];
+  const locks: string[] = [];
+  const fetches: Array<{ folder: string; range: string; source: boolean }> = [];
+  let listCalls = 0;
   let open = "";
   const client = {
     async list(options?: { statusQuery?: object }) {
+      listCalls++;
       const counts = (messages: number, unseen: number) =>
         options?.statusQuery && { status: { messages, unseen } };
       return [
@@ -259,6 +263,7 @@ function fakeIcloud() {
     },
     async getMailboxLock(path: string) {
       open = path;
+      locks.push(path);
       return { release() {} };
     },
     async search(criteria: any) {
@@ -266,10 +271,28 @@ function fakeIcloud() {
       if (criteria.or?.some((c: any) => c.from === "mailer-daemon")) return [...reports.keys()];
       return [7];
     },
-    async *fetch(range: string, query: { bodyParts?: Array<{ key: string }>; source?: object }) {
+    async *fetch(
+      range: string,
+      query: { bodyParts?: Array<{ key: string }>; source?: object | boolean }
+    ) {
+      fetches.push({ folder: open, range, source: Boolean(query.source) });
       if (query.source) {
         for (const uid of range.split(",").map(Number)) {
-          yield { uid, internalDate: new Date(), source: Buffer.from(reports.get(uid)!) };
+          const raw =
+            reports.get(uid) ??
+            `From: Bob <bob@example.com>\r\nTo: peter@poieti.com\r\nSubject: Thread ${uid}\r\n\r\nBody ${uid}`;
+          yield {
+            uid,
+            internalDate: new Date(),
+            envelope: {
+              date: new Date(Date.UTC(2026, 9, 20, 9)),
+              subject: `Thread ${uid}`,
+              from: [{ name: "Bob", address: "bob@example.com" }],
+              to: [{ address: "peter@poieti.com" }],
+            },
+            flags: new Set(["\\Seen"]),
+            source: Buffer.from(raw),
+          };
         }
         return;
       }
@@ -330,6 +353,9 @@ function fakeIcloud() {
     recorded,
     searches,
     previews,
+    locks,
+    fetches,
+    listCalls: () => listCalls,
     sessionSends,
     sessions,
     reports,
@@ -751,5 +777,58 @@ describe("mail tools", () => {
       reason: "<nobody@gone.example>: 550 5.1.1 User unknown",
     });
     expect(Date.parse(result.bouncesCheckedAt)).toBeGreaterThanOrEqual(sentAt + 80);
+  });
+
+  it("never blocks pure Gmail calls behind icloud.serialize()", async () => {
+    let releaseIcloud!: () => void;
+    const held = new Promise<void>((resolve) => (releaseIcloud = resolve));
+    let queue: Promise<unknown> = Promise.resolve();
+    (icloud.icloud as any).serialize = <T>(fn: () => Promise<T>): Promise<T> => {
+      const next = queue.then(fn);
+      queue = next.then(
+        () => undefined,
+        () => undefined
+      );
+      return next;
+    };
+    const origWithImap = icloud.icloud.withImap;
+    (icloud.icloud as any).withImap = async (fn: any) => {
+      await held;
+      return origWithImap(fn);
+    };
+
+    const icloudSearch = call("mail_search", { accounts: ["iCloud"], folder: "inbox" });
+    // Gmail search and read must complete immediately while iCloud holds the serialization lock.
+    const [gmailFound, gmailMsg] = await Promise.all([
+      call("mail_search", { accounts: [ME], unread: true }),
+      call("mail_read", { id: `gmail:m:${ME}:m1` }),
+    ]);
+    expect(gmailFound.messages[0].account).toBe(ME);
+    expect(gmailMsg.body).toBe("Can we meet Thursday?");
+
+    releaseIcloud();
+    const icloudFound = await icloudSearch;
+    expect(icloudFound.messages[0].account).toBe("iCloud");
+  });
+
+  it("caches iCloud mailbox LIST and uses one mailbox lock for single-folder search + snippets", async () => {
+    await call("mail_search", { accounts: ["iCloud"], folder: "inbox" });
+    expect(icloud.listCalls()).toBe(1);
+    expect(icloud.locks).toEqual(["INBOX"]);
+
+    icloud.locks.length = 0;
+    await call("mail_search", { accounts: ["iCloud"], folder: "inbox" });
+    expect(icloud.listCalls()).toBe(1); // served from 5-minute mailbox cache
+    expect(icloud.locks).toEqual(["INBOX"]); // single-pass lock covers both headers and snippets
+  });
+
+  it("batches per-folder IMAP body fetches when reading an iCloud conversation", async () => {
+    const seedId = encodeImapId("iCloud", "INBOX", 7);
+    const thread = await call("mail_read", { id: seedId, thread: true });
+    expect(thread.messages.length).toBeGreaterThanOrEqual(1);
+    const sourceFetches = icloud.fetches.filter((f) => f.source);
+    // One batched source fetch per folder in the thread, never N serial fetchOne calls.
+    expect(sourceFetches.length).toBeLessThanOrEqual(2);
+    expect(sourceFetches.every((f) => f.range.length > 0)).toBe(true);
   });
 });

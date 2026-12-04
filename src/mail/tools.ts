@@ -48,6 +48,7 @@ import {
   imapMarkUnread,
   imapMoveMessageById,
   imapReadMessage,
+  imapReadMessagesOnClient,
   imapRenameMailbox,
   imapScanHeaders,
   imapUnflagMessage,
@@ -58,7 +59,7 @@ import { splitAddresses, type MimeDraftAttachment } from "../services/mimeDraft.
 import { editedContent, FORWARD_INTRO } from "../services/quotedContent.js";
 import { withSubjectPrefix } from "../services/replyForward.js";
 import { resolveSmtpConfig, type SmtpSession } from "../services/smtpMailer.js";
-import type { AttachmentInput as InlineAttachment, Draft } from "../types.js";
+import type { AttachmentInput as InlineAttachment, Draft, MessageResource } from "../types.js";
 import { escapeHtml } from "../utils/escapeHtml.js";
 import { htmlToText } from "../utils/htmlText.js";
 import { decodePartPreview } from "../utils/mimeParse.js";
@@ -76,7 +77,17 @@ import {
 
 /** How long discovered sending addresses are trusted before Sent is scanned again. */
 const DISCOVERY_INTERVAL_MS = 24 * 60 * 60 * 1000;
+/** How long the iCloud IMAP mailbox list is cached before re-running LIST. */
+const ICLOUD_MAILBOXES_TTL_MS = 5 * 60 * 1000;
+/** How long Gmail label names are cached per GoogleAccounts instance. */
+const GMAIL_LABELS_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_BODY_CHARS = 20000;
+
+const icloudMailboxCaches = new WeakMap<ConnectorContext, { at: number; boxes: Mailbox[] }>();
+const gmailLabelCaches = new WeakMap<
+  GoogleAccounts,
+  Map<string, { at: number; promise: Promise<Map<string, string>> }>
+>();
 /** Most drafts one mail_create_draft or mail_send takes; a batch must finish within a tool call. */
 const MAX_BATCH = 20;
 /**
@@ -262,22 +273,29 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       idempotentHint: kind === "read",
       openWorldHint: true,
     };
+    // Only iCloud IMAP/SMTP/settings operations acquire icloud.serialize(); pure Gmail calls run concurrently.
     registerTool(server, name, { description, inputSchema, annotations }, (args) =>
-      // iCloud drafts and sends are serialized, and read the current settings.
-      icloud
-        ? icloud.serialize(() =>
-            toolResult(async () => {
-              await icloud.refresh();
-              return fn(args);
-            })
-          )
-        : toolResult(() => fn(args))
+      toolResult(() => fn(args))
     );
   }
 
   function needIcloud(): ConnectorContext {
     if (!icloud) throw new Error("No iCloud account is configured.");
     return icloud;
+  }
+
+  /** Run an iCloud IMAP/SMTP/settings operation inside the iCloud serialization lock with fresh settings. */
+  function runIcloud<T>(fn: (ctx: ConnectorContext) => Promise<T>): Promise<T> {
+    const ctx = needIcloud();
+    return ctx.serialize(async () => {
+      await ctx.refresh();
+      return fn(ctx);
+    });
+  }
+
+  /** Refresh cached iCloud settings without taking the IMAP serialization lock (for Gmail signatures/names). */
+  async function refreshSettings(): Promise<void> {
+    if (icloud) await icloud.refresh();
   }
 
   function needGmail(): { google: GoogleAccounts; gmail: Gmail } {
@@ -303,6 +321,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       }
       return all;
     }
+    if (icloud) await refreshSettings();
     const found: Account[] = [];
     for (const name of names) {
       const isIcloud =
@@ -334,6 +353,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
   /** Whether `address` sends as `account`: an iCloud sending address, or a Gmail send-as. */
   async function sendsAs(account: Account, address: string): Promise<boolean> {
     if (account.kind === "icloud") {
+      await refreshSettings();
       return needIcloud().settings.addresses.some((item) => sameAddress(item, address));
     }
     const list = await needGmail().gmail.sendAs(account.name);
@@ -392,22 +412,34 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
 
   // ---------------------------------------------------------------- Views
 
-  const labelNameCache = new Map<string, Promise<Map<string, string>>>();
   function labelNames(account: string): Promise<Map<string, string>> {
-    let names = labelNameCache.get(account);
-    if (!names) {
-      names = needGmail()
-        .gmail.listLabels(account)
-        .then(
-          (list) =>
-            new Map<string, string>(
-              list.labels.map((label: { id: string; name: string }) => [label.id, label.name])
-            )
-        )
-        .catch(() => new Map<string, string>());
-      labelNameCache.set(account, names);
+    const { google: g, gmail: gm } = needGmail();
+    let cache = gmailLabelCaches.get(g);
+    if (!cache) {
+      cache = new Map();
+      gmailLabelCaches.set(g, cache);
     }
-    return names;
+    const now = Date.now();
+    const cached = cache.get(account);
+    if (cached && now - cached.at < GMAIL_LABELS_TTL_MS) return cached.promise;
+    const promise = gm
+      .listLabels(account)
+      .then(
+        (list) =>
+          new Map<string, string>(
+            list.labels.map((label: { id: string; name: string }) => [label.id, label.name])
+          )
+      )
+      .catch(() => {
+        if (cache?.get(account)?.promise === promise) cache.delete(account);
+        return new Map<string, string>();
+      });
+    cache.set(account, { at: now, promise });
+    return promise;
+  }
+
+  function invalidateGmailLabels(account: string): void {
+    if (google) gmailLabelCaches.get(google)?.delete(account);
   }
 
   function shownLabels(ids: string[], names: Map<string, string>): string[] {
@@ -515,78 +547,111 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
 
   // ---------------------------------------------------------------- iCloud helpers
 
-  async function icloudMailboxes(): Promise<Mailbox[]> {
-    return needIcloud().withImap(async (client) => (await client.list()) as Mailbox[]);
+  async function icloudMailboxesOnClient(
+    ctx: ConnectorContext,
+    client: ImapFlow
+  ): Promise<Mailbox[]> {
+    const cached = icloudMailboxCaches.get(ctx);
+    if (cached && Date.now() - cached.at < ICLOUD_MAILBOXES_TTL_MS) return cached.boxes;
+    const boxes = (await client.list()) as Mailbox[];
+    icloudMailboxCaches.set(ctx, { at: Date.now(), boxes });
+    return boxes;
   }
 
-  async function icloudFolderPath(folder: string): Promise<string> {
-    return imapFolderPaths(await icloudMailboxes(), folder)[0];
+  function invalidateIcloudMailboxes(ctx: ConnectorContext): void {
+    icloudMailboxCaches.delete(ctx);
+  }
+
+  async function icloudMailboxes(ctx: ConnectorContext): Promise<Mailbox[]> {
+    const cached = icloudMailboxCaches.get(ctx);
+    if (cached && Date.now() - cached.at < ICLOUD_MAILBOXES_TTL_MS) return cached.boxes;
+    return ctx.withImap((client) => icloudMailboxesOnClient(ctx, client));
+  }
+
+  async function icloudFolderPath(ctx: ConnectorContext, folder: string): Promise<string> {
+    return imapFolderPaths(await icloudMailboxes(ctx), folder)[0];
   }
 
   async function searchIcloud(query: MailQuery, limit: number, offset: number) {
-    const ctx = needIcloud();
-    return ctx.withImap(async (client) => {
-      const paths = imapFolderPaths((await client.list()) as Mailbox[], query.folder);
-      const criteria = imapCriteria(query);
-      const found: Array<{ row: MailRow; path: string; uid: number; text?: TextPart }> = [];
-      let total = 0;
-      for (const path of paths) {
-        const lock = await client.getMailboxLock(path);
-        try {
-          const uids = await client.search(criteria, { uid: true });
-          const matched = Array.isArray(uids) ? uids : [];
-          total += matched.length;
-          // UIDs grow with arrival, so the newest are last.
-          const recent = matched.slice(-(offset + limit));
-          if (!recent.length) continue;
-          for await (const message of client.fetch(
-            recent.join(","),
-            { envelope: true, flags: true, bodyStructure: true },
-            { uid: true }
-          )) {
-            const envelope = message.envelope ?? {};
-            const cc = addresses(envelope.cc);
-            found.push({
-              row: {
-                id: encodeImapId(ctx.account, path, message.uid),
-                account: ctx.account,
-                folder: path,
-                date: envelope.date ? new Date(envelope.date).toISOString() : undefined,
-                from: addresses(envelope.from)[0] ?? "",
-                to: addresses(envelope.to),
-                ...(cc.length && { cc }),
-                subject: envelope.subject || "(no subject)",
-                unread: !message.flags?.has("\\Seen"),
-                flagged: message.flags?.has("\\Flagged") ?? false,
-              },
-              path,
-              uid: message.uid,
-              text: previewPart(message.bodyStructure),
-            });
+    return runIcloud((ctx) =>
+      ctx.withImap(async (client) => {
+        const paths = imapFolderPaths(await icloudMailboxesOnClient(ctx, client), query.folder);
+        const criteria = imapCriteria(query);
+        const found: Array<{ row: MailRow; path: string; uid: number; text?: TextPart }> = [];
+        let total = 0;
+        const singleFolder = paths.length === 1;
+        let snippetsLoaded = false;
+        for (const path of paths) {
+          const lock = await client.getMailboxLock(path);
+          try {
+            const uids = await client.search(criteria, { uid: true });
+            const matched = Array.isArray(uids) ? uids : [];
+            total += matched.length;
+            // UIDs grow with arrival, so the newest are last.
+            const recent = matched.slice(-(offset + limit));
+            if (!recent.length) continue;
+            for await (const message of client.fetch(
+              recent.join(","),
+              { envelope: true, flags: true, bodyStructure: true },
+              { uid: true }
+            )) {
+              const envelope = message.envelope ?? {};
+              const cc = addresses(envelope.cc);
+              found.push({
+                row: {
+                  id: encodeImapId(ctx.account, path, message.uid),
+                  account: ctx.account,
+                  folder: path,
+                  date: envelope.date ? new Date(envelope.date).toISOString() : undefined,
+                  from: addresses(envelope.from)[0] ?? "",
+                  to: addresses(envelope.to),
+                  ...(cc.length && { cc }),
+                  subject: envelope.subject || "(no subject)",
+                  unread: !message.flags?.has("\\Seen"),
+                  flagged: message.flags?.has("\\Flagged") ?? false,
+                },
+                path,
+                uid: message.uid,
+                text: previewPart(message.bodyStructure),
+              });
+            }
+            if (singleFolder) {
+              // Single-pass snippet fetch while this mailbox lock is already held (saves a SELECT round-trip).
+              found.sort((a, b) => (b.row.date ?? "").localeCompare(a.row.date ?? ""));
+              const page = found.slice(offset, offset + limit);
+              await addSnippets(client, new Map(page.map((item) => [item.uid, item]))).catch(
+                () => undefined
+              );
+              snippetsLoaded = true;
+            }
+          } finally {
+            lock.release();
           }
-        } finally {
-          lock.release();
         }
-      }
-      found.sort((a, b) => (b.row.date ?? "").localeCompare(a.row.date ?? ""));
-      const page = found.slice(offset, offset + limit);
-      // Snippets only for the rows returned, not every candidate of every folder.
-      for (const path of new Set(page.map((item) => item.path))) {
-        const lock = await client.getMailboxLock(path);
-        try {
-          const rows = page.filter((item) => item.path === path);
-          await addSnippets(client, new Map(rows.map((item) => [item.uid, item]))).catch(
-            () => undefined
-          );
-        } finally {
-          lock.release();
+        if (!snippetsLoaded) {
+          found.sort((a, b) => (b.row.date ?? "").localeCompare(a.row.date ?? ""));
         }
-      }
-      return {
-        messages: page.map((item) => item.row),
-        next: offset + limit < total ? offset + limit : undefined,
-      };
-    });
+        const page = found.slice(offset, offset + limit);
+        if (!snippetsLoaded) {
+          // Snippets only for the rows returned, not every candidate of every folder.
+          for (const path of new Set(page.map((item) => item.path))) {
+            const lock = await client.getMailboxLock(path);
+            try {
+              const rows = page.filter((item) => item.path === path);
+              await addSnippets(client, new Map(rows.map((item) => [item.uid, item]))).catch(
+                () => undefined
+              );
+            } finally {
+              lock.release();
+            }
+          }
+        }
+        return {
+          messages: page.map((item) => item.row),
+          next: offset + limit < total ? offset + limit : undefined,
+        };
+      })
+    );
   }
 
   /**
@@ -647,16 +712,13 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     needIcloud().checkId(id);
   }
 
-  async function icloudMessage(id: string, format: string, maxBodyChars: number) {
-    const ctx = needIcloud();
-    checkIcloudId(id);
-    const read = await imapReadMessage(id, false, ctx.imapDeps);
-    if (!read.message) throw new Error(read.error ?? "The message could not be read.");
-    const message = read.message;
-    if (/draft/i.test(message.mailbox ?? "")) {
-      // A draft another mail app saved: its revision lets mail_send send it.
-      return icloudDraftResult(await ctx.drafts.getImapDraft(id));
-    }
+  function formatIcloudMessage(
+    ctx: ConnectorContext,
+    id: string,
+    message: MessageResource,
+    format: string,
+    maxBodyChars: number
+  ) {
     const text = tidyText(message.textBody || htmlToText(message.htmlBody ?? ""));
     const replyTo = message.replyTo.filter(
       (address) => !message.from.some((item) => sameAddress(item, address))
@@ -685,25 +747,56 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     };
   }
 
+  async function icloudMessage(id: string, format: string, maxBodyChars: number) {
+    return runIcloud(async (ctx) => {
+      checkIcloudId(id);
+      const read = await imapReadMessage(id, false, ctx.imapDeps);
+      if (!read.message) throw new Error(read.error ?? "The message could not be read.");
+      const message = read.message;
+      if (/draft/i.test(message.mailbox ?? "")) {
+        // A draft another mail app saved: its revision lets mail_send send it.
+        return icloudDraftResult(await ctx.drafts.getImapDraft(id));
+      }
+      return formatIcloudMessage(ctx, id, message, format, maxBodyChars);
+    });
+  }
+
   /** The conversation an iCloud message is in, oldest first, from every folder. */
   async function icloudConversation(id: string, format: string, maxBodyChars: number) {
-    const ctx = needIcloud();
-    checkIcloudId(id);
-    const found = await ctx.withImap((client) =>
-      findConversation(client, decodeImapId(id)!, (address) =>
-        ctx.settings.addresses.some((own) => sameAddress(own, address))
-      )
-    );
-    const messages = [];
-    for (const item of found.messages) {
-      const itemId = encodeImapId(ctx.account, item.path, item.uid);
-      messages.push(await icloudMessage(itemId, format, maxBodyChars));
-    }
-    return {
-      account: ctx.account,
-      messages,
-      ...(found.omitted && { omitted: found.omitted }),
-    };
+    return runIcloud(async (ctx) => {
+      checkIcloudId(id);
+      const { found, fetched } = await ctx.withImap(async (client) => {
+        const boxes = await icloudMailboxesOnClient(ctx, client);
+        const found = await findConversation(
+          client,
+          decodeImapId(id)!,
+          (address) => ctx.settings.addresses.some((own) => sameAddress(own, address)),
+          boxes
+        );
+        // Batch-fetch all non-draft conversation messages grouped by folder (1 lock + 1 FETCH per folder).
+        const nonDrafts = found.messages.filter((item) => !/draft/i.test(item.path));
+        const fetched = nonDrafts.length
+          ? await imapReadMessagesOnClient(client as any, ctx.account, nonDrafts, false)
+          : new Map<string, MessageResource>();
+        return { found, fetched };
+      });
+      const messages = [];
+      for (const item of found.messages) {
+        const itemId = encodeImapId(ctx.account, item.path, item.uid);
+        if (/draft/i.test(item.path)) {
+          messages.push(icloudDraftResult(await ctx.drafts.getImapDraft(itemId)));
+          continue;
+        }
+        const message = fetched.get(itemId);
+        if (!message) throw new Error(`IMAP message UID ${item.uid} not found in "${item.path}".`);
+        messages.push(formatIcloudMessage(ctx, itemId, message, format, maxBodyChars));
+      }
+      return {
+        account: ctx.account,
+        messages,
+        ...(found.omitted && { omitted: found.omitted }),
+      };
+    });
   }
 
   /** A forward of an iCloud message, with its attachments, below the comments. */
@@ -945,7 +1038,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       const parsed = parseGmailId(args.id);
       if (!parsed) {
         if (args.id.startsWith("apple-draft:")) {
-          return icloudDraftResult(await needIcloud().drafts.getDraft(args.id));
+          return runIcloud(async (ctx) => icloudDraftResult(await ctx.drafts.getDraft(args.id)));
         }
         return args.thread
           ? icloudConversation(args.id, args.format, args.maxBodyChars)
@@ -1042,12 +1135,10 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       }
       const at = args.id.lastIndexOf("#");
       const message = args.id.slice(0, at);
-      checkIcloudId(message);
-      const result = await imapFetchAttachment(
-        message,
-        args.id.slice(at + 1),
-        needIcloud().imapDeps
-      );
+      const result = await runIcloud(async (ctx) => {
+        checkIcloudId(message);
+        return imapFetchAttachment(message, args.id.slice(at + 1), ctx.imapDeps);
+      });
       if (!result.success) throw new Error(result.error ?? "Attachment not found.");
       if ((result.bytes ?? 0) > MAX_ATTACHMENT_BYTES) throw new Error("Attachment exceeds 20 MiB.");
       if ((args as { link?: boolean }).link) {
@@ -1073,52 +1164,63 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     { accounts: accountsField() },
     "read",
     async (args) => {
-      const folders: unknown[] = [];
-      const errors: unknown[] = [];
-      for (const account of await mailAccounts(args.accounts)) {
-        try {
-          if (account.kind === "icloud") {
-            const boxes = await needIcloud().withImap(
-              async (client) =>
-                (await client.list({
-                  statusQuery: { messages: true, unseen: true },
-                })) as Mailbox[]
-            );
-            for (const box of boxes) {
-              const special = mailboxSpecial(box);
-              folders.push({
-                account: account.name,
-                name: box.path,
-                ...(special && { special }),
-                ...(box.status && { total: box.status.messages, unread: box.status.unseen }),
-              });
+      const targets = await mailAccounts(args.accounts);
+      const perAccount = await Promise.all(
+        targets.map(async (account) => {
+          const ownFolders: unknown[] = [];
+          try {
+            if (account.kind === "icloud") {
+              const boxes = await runIcloud((ctx) =>
+                ctx.withImap(async (client) => {
+                  const listed = (await client.list({
+                    statusQuery: { messages: true, unseen: true },
+                  })) as Mailbox[];
+                  icloudMailboxCaches.set(ctx, { at: Date.now(), boxes: listed });
+                  return listed;
+                })
+              );
+              for (const box of boxes) {
+                const special = mailboxSpecial(box);
+                ownFolders.push({
+                  account: account.name,
+                  name: box.path,
+                  ...(special && { special }),
+                  ...(box.status && { total: box.status.messages, unread: box.status.unseen }),
+                });
+              }
+            } else {
+              const { gmail } = needGmail();
+              const labels = (await gmail.listLabels(account.name)).labels.filter(
+                (label: { id: string }) =>
+                  !/^(CATEGORY_|CHAT$|UNREAD$|STARRED$|IMPORTANT$)/.test(label.id)
+              );
+              const counts = await gmail
+                .labelCounts(
+                  account.name,
+                  labels.map((label: { id: string }) => label.id)
+                )
+                .catch(() => new Map<string, { total: number; unread: number }>());
+              for (const label of labels) {
+                const special = specialFolder(label.id === "SPAM" ? "junk" : label.id);
+                ownFolders.push({
+                  account: account.name,
+                  name: label.name,
+                  ...(label.type === "system" && special && { special }),
+                  ...counts.get(label.id),
+                });
+              }
             }
-          } else {
-            const { gmail } = needGmail();
-            const labels = (await gmail.listLabels(account.name)).labels.filter(
-              (label: { id: string }) =>
-                !/^(CATEGORY_|CHAT$|UNREAD$|STARRED$|IMPORTANT$)/.test(label.id)
-            );
-            const counts = await gmail
-              .labelCounts(
-                account.name,
-                labels.map((label: { id: string }) => label.id)
-              )
-              .catch(() => new Map<string, { total: number; unread: number }>());
-            for (const label of labels) {
-              const special = specialFolder(label.id === "SPAM" ? "junk" : label.id);
-              folders.push({
-                account: account.name,
-                name: label.name,
-                ...(label.type === "system" && special && { special }),
-                ...counts.get(label.id),
-              });
-            }
+            return { folders: ownFolders };
+          } catch (error) {
+            return {
+              folders: [] as unknown[],
+              error: { account: account.name, error: (error as Error).message },
+            };
           }
-        } catch (error) {
-          errors.push({ account: account.name, error: (error as Error).message });
-        }
-      }
+        })
+      );
+      const folders = perAccount.flatMap((entry) => entry.folders);
+      const errors = perAccount.flatMap((entry) => (entry.error ? [entry.error] : []));
       return { folders, ...(errors.length && { errors }) };
     }
   );
@@ -1278,9 +1380,10 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
   }
 
   async function createIcloudDraft(args: any) {
-    const ctx = needIcloud();
-    return icloudFiles(args.attachments, async (files) =>
-      icloudDraftResult(await ctx.drafts.createDraft(await buildIcloudComposeInput(args, files)))
+    return runIcloud((ctx) =>
+      icloudFiles(args.attachments, async (files) =>
+        icloudDraftResult(await ctx.drafts.createDraft(await buildIcloudComposeInput(args, files)))
+      )
     );
   }
 
@@ -1300,6 +1403,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
   }
 
   async function createGmailDraft(account: string, args: any) {
+    await refreshSettings();
     const { gmail } = needGmail();
     const signer = args.from ?? (await gmailDefaultAddress(account));
     const content = signed(
@@ -1367,6 +1471,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       }
       const hasBody = args.body !== undefined || Boolean(args.htmlBody);
       if (account.kind === "gmail") {
+        await refreshSettings();
         const { gmail } = needGmail();
         const { draft } = await checkedGmailDraft(args.draftId, args.revision);
         const signer =
@@ -1402,39 +1507,40 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           "This draft was saved by another mail app: send or delete it here, or edit it there."
         );
       }
-      const ctx = needIcloud();
-      const from = args.from ? icloudSender(args.from) : undefined;
-      const resolveContent = hasBody
-        ? (current: Draft) => {
-            const signer = from ?? addressesIn(current.from)[0] ?? current.from;
-            const next = signed(
-              { body: args.body, htmlBody: args.htmlBody },
-              signer,
-              args.includeSignature
-            );
-            // Body and HTML stay in step, and the quoted original stays below.
-            return editedContent(
-              current,
-              { body: next.body, htmlBody: next.htmlBody || undefined },
-              args.quoteOriginal
-            );
-          }
-        : undefined;
-      return icloudFiles(args.attachmentsToAdd, async (files) =>
-        icloudDraftResult(
-          await ctx.drafts.updateDraft(args.draftId, {
-            expectedRevision: args.revision,
-            from,
-            to: args.to,
-            cc: args.cc,
-            bcc: args.bcc,
-            subject: args.subject,
-            resolveContent,
-            attachmentsToAdd: files,
-            attachmentNamesToRemove: args.attachmentNamesToRemove,
-          })
-        )
-      );
+      return runIcloud((ctx) => {
+        const from = args.from ? icloudSender(args.from) : undefined;
+        const resolveContent = hasBody
+          ? (current: Draft) => {
+              const signer = from ?? addressesIn(current.from)[0] ?? current.from;
+              const next = signed(
+                { body: args.body, htmlBody: args.htmlBody },
+                signer,
+                args.includeSignature
+              );
+              // Body and HTML stay in step, and the quoted original stays below.
+              return editedContent(
+                current,
+                { body: next.body, htmlBody: next.htmlBody || undefined },
+                args.quoteOriginal
+              );
+            }
+          : undefined;
+        return icloudFiles(args.attachmentsToAdd, async (files) =>
+          icloudDraftResult(
+            await ctx.drafts.updateDraft(args.draftId, {
+              expectedRevision: args.revision,
+              from,
+              to: args.to,
+              cc: args.cc,
+              bcc: args.bcc,
+              subject: args.subject,
+              resolveContent,
+              attachmentsToAdd: files,
+              attachmentNamesToRemove: args.attachmentNamesToRemove,
+            })
+          )
+        );
+      });
     }
   );
 
@@ -1451,41 +1557,52 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     },
     "read",
     async (args) => {
-      const drafts: unknown[] = [];
-      const errors: unknown[] = [];
       const words: string[] = args.text?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
-      for (const account of await mailAccounts(args.accounts)) {
-        try {
-          if (account.kind === "icloud") {
-            const list = await needIcloud().drafts.listDrafts();
-            if (!list.success) throw new Error(list.error ?? "Could not list drafts.");
-            const found = (list.drafts ?? [])
-              .filter((draft) => {
-                const haystack = [draft.subject, ...draft.to, ...draft.cc, ...draft.bcc, draft.body]
-                  .join("\n")
-                  .toLowerCase();
-                return words.every((word) => haystack.includes(word));
-              })
-              .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
-              .slice(0, args.limit);
-            drafts.push(...found.map((draft) => icloudDraft(draft, false)));
-          } else {
+      const targets = await mailAccounts(args.accounts);
+      const perAccount = await Promise.all(
+        targets.map(async (account) => {
+          try {
+            if (account.kind === "icloud") {
+              const list = await runIcloud((ctx) => ctx.drafts.listDrafts());
+              if (!list.success) throw new Error(list.error ?? "Could not list drafts.");
+              const found = (list.drafts ?? [])
+                .filter((draft) => {
+                  const haystack = [
+                    draft.subject,
+                    ...draft.to,
+                    ...draft.cc,
+                    ...draft.bcc,
+                    draft.body,
+                  ]
+                    .join("\n")
+                    .toLowerCase();
+                  return words.every((word) => haystack.includes(word));
+                })
+                .sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""))
+                .slice(0, args.limit);
+              return { drafts: found.map((draft) => icloudDraft(draft, false)) as unknown[] };
+            }
             const list = await needGmail().gmail.listDrafts(account.name, {
               pageSize: args.limit,
               ...(args.text && { query: args.text }),
             });
-            drafts.push(
-              ...list.drafts.map((view: any) =>
+            return {
+              drafts: list.drafts.map((view: any) =>
                 view.error
                   ? { draftId: gmailId("draft", account.name, view.id), error: view.error }
                   : gmailDraft(account.name, view)
-              )
-            );
+              ) as unknown[],
+            };
+          } catch (error) {
+            return {
+              drafts: [] as unknown[],
+              error: { account: account.name, error: (error as Error).message },
+            };
           }
-        } catch (error) {
-          errors.push({ account: account.name, error: (error as Error).message });
-        }
-      }
+        })
+      );
+      const drafts = perAccount.flatMap((entry) => entry.drafts);
+      const errors = perAccount.flatMap((entry) => (entry.error ? [entry.error] : []));
       return { drafts, ...(errors.length && { errors }) };
     }
   );
@@ -1502,13 +1619,17 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         return { deleted: args.draftId };
       }
       if (args.draftId.startsWith("apple-draft:")) {
-        const result = await needIcloud().drafts.deleteDraft(args.draftId);
-        if (!result.success) throw new Error(result.error ?? "The draft could not be deleted.");
-        return { deleted: args.draftId };
+        return runIcloud(async (ctx) => {
+          const result = await ctx.drafts.deleteDraft(args.draftId);
+          if (!result.success) throw new Error(result.error ?? "The draft could not be deleted.");
+          return { deleted: args.draftId };
+        });
       }
-      checkIcloudId(args.draftId);
-      opResult(await imapDeleteMessageById(args.draftId, needIcloud().imapDeps));
-      return { deleted: args.draftId };
+      return runIcloud(async (ctx) => {
+        checkIcloudId(args.draftId);
+        opResult(await imapDeleteMessageById(args.draftId, ctx.imapDeps));
+        return { deleted: args.draftId };
+      });
     }
   );
 
@@ -1583,6 +1704,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         throw new Error("Give at least one recipient.");
       }
       if (account.kind === "gmail") {
+        await refreshSettings();
         const { gmail } = needGmail();
         const signer = args.from ?? (await gmailDefaultAddress(account.name));
         const content = signed(
@@ -1628,26 +1750,27 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           ...(headers.Subject !== undefined && { subject: headers.Subject }),
         };
       }
-      const ctx = needIcloud();
-      const result = await icloudFiles(args.attachments, async (files) =>
-        ctx.drafts.sendDirect(await buildIcloudComposeInput(args, files))
-      );
-      if (!result.success) {
-        throw new SendFailure(result.error ?? "The message was not sent.", result.uncertain);
-      }
-      const draft = result.draft;
-      return {
-        sent: true as const,
-        account: ctx.account,
-        ...(result.sentMessageId && { id: result.sentMessageId }),
-        ...(result.messageId && { messageId: result.messageId }),
-        ...(result.sentAt && { sentAt: result.sentAt }),
-        ...(draft && { to: displayAddresses(draft.to) }),
-        ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
-        ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
-        ...(draft && { subject: draft.subject }),
-        ...(result.warning && { warning: result.warning }),
-      };
+      return runIcloud(async (ctx) => {
+        const result = await icloudFiles(args.attachments, async (files) =>
+          ctx.drafts.sendDirect(await buildIcloudComposeInput(args, files))
+        );
+        if (!result.success) {
+          throw new SendFailure(result.error ?? "The message was not sent.", result.uncertain);
+        }
+        const draft = result.draft;
+        return {
+          sent: true as const,
+          account: ctx.account,
+          ...(result.sentMessageId && { id: result.sentMessageId }),
+          ...(result.messageId && { messageId: result.messageId }),
+          ...(result.sentAt && { sentAt: result.sentAt }),
+          ...(draft && { to: displayAddresses(draft.to) }),
+          ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
+          ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
+          ...(draft && { subject: draft.subject }),
+          ...(result.warning && { warning: result.warning }),
+        };
+      });
     }
   );
 
@@ -1658,6 +1781,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     }
     const hasBody = args.body !== undefined || Boolean(args.htmlBody);
     if (account.kind === "gmail") {
+      await refreshSettings();
       const { gmail } = needGmail();
       const { draft } = await checkedGmailDraft(args.draftId, args.revision);
       const signer =
@@ -1694,53 +1818,54 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         "This draft was saved by another mail app: send or delete it here, or edit it there."
       );
     }
-    const ctx = needIcloud();
-    const from = args.from ? icloudSender(args.from) : undefined;
-    const resolveContent = hasBody
-      ? (current: Draft) => {
-          const signer = from ?? addressesIn(current.from)[0] ?? current.from;
-          const next = signed(
-            { body: args.body, htmlBody: args.htmlBody },
-            signer,
-            args.includeSignature
-          );
-          return editedContent(
-            current,
-            { body: next.body, htmlBody: next.htmlBody || undefined },
-            args.quoteOriginal
-          );
-        }
-      : undefined;
-    const result = await icloudFiles(args.attachmentsToAdd, (files) =>
-      ctx.drafts.updateAndSendDraft(args.draftId, {
-        expectedRevision: args.revision,
-        from,
-        to: args.to,
-        cc: args.cc,
-        bcc: args.bcc,
-        subject: args.subject,
-        resolveContent,
-        attachmentsToAdd: files,
-        attachmentNamesToRemove: args.attachmentNamesToRemove,
-      })
-    );
-    if (!result.success) {
-      throw new SendFailure(result.error ?? "The draft was not sent.", result.uncertain);
-    }
-    const draft = result.draft;
-    return {
-      draftId: args.draftId,
-      sent: true,
-      account: ctx.account,
-      ...(result.sentMessageId && { id: result.sentMessageId }),
-      ...(result.messageId && { messageId: result.messageId }),
-      ...(result.sentAt && { sentAt: result.sentAt }),
-      ...(draft && { to: displayAddresses(draft.to) }),
-      ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
-      ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
-      ...(draft && { subject: draft.subject }),
-      ...(result.warning && { warning: result.warning }),
-    };
+    return runIcloud(async (ctx) => {
+      const from = args.from ? icloudSender(args.from) : undefined;
+      const resolveContent = hasBody
+        ? (current: Draft) => {
+            const signer = from ?? addressesIn(current.from)[0] ?? current.from;
+            const next = signed(
+              { body: args.body, htmlBody: args.htmlBody },
+              signer,
+              args.includeSignature
+            );
+            return editedContent(
+              current,
+              { body: next.body, htmlBody: next.htmlBody || undefined },
+              args.quoteOriginal
+            );
+          }
+        : undefined;
+      const result = await icloudFiles(args.attachmentsToAdd, (files) =>
+        ctx.drafts.updateAndSendDraft(args.draftId, {
+          expectedRevision: args.revision,
+          from,
+          to: args.to,
+          cc: args.cc,
+          bcc: args.bcc,
+          subject: args.subject,
+          resolveContent,
+          attachmentsToAdd: files,
+          attachmentNamesToRemove: args.attachmentNamesToRemove,
+        })
+      );
+      if (!result.success) {
+        throw new SendFailure(result.error ?? "The draft was not sent.", result.uncertain);
+      }
+      const draft = result.draft;
+      return {
+        draftId: args.draftId,
+        sent: true as const,
+        account: ctx.account,
+        ...(result.sentMessageId && { id: result.sentMessageId }),
+        ...(result.messageId && { messageId: result.messageId }),
+        ...(result.sentAt && { sentAt: result.sentAt }),
+        ...(draft && { to: displayAddresses(draft.to) }),
+        ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
+        ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
+        ...(draft && { subject: draft.subject }),
+        ...(result.warning && { warning: result.warning }),
+      };
+    });
   }
 
   /** A send that failed; `uncertain` when the message may still have gone. */
@@ -1802,27 +1927,31 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         ...(headers.Subject !== undefined && { subject: headers.Subject }),
       };
     }
-    const drafts = needIcloud().drafts;
-    const result = id.startsWith("apple-draft:")
-      ? await drafts.sendDraft(id, revision, smtp?.send)
-      : await drafts.sendImapDraft(id, revision, smtp?.send);
-    if (!result.success) {
-      throw new SendFailure(result.error ?? "The draft was not sent.", result.uncertain);
-    }
-    const draft = result.draft;
-    return {
-      draftId: id,
-      sent: true,
-      account: needIcloud().account,
-      ...(result.sentMessageId && { id: result.sentMessageId }),
-      ...(result.messageId && { messageId: result.messageId }),
-      ...(result.sentAt && { sentAt: result.sentAt }),
-      ...(draft && { to: displayAddresses(draft.to) }),
-      ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
-      ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
-      ...(draft && { subject: draft.subject }),
-      ...(result.warning && { warning: result.warning }),
+    const sendIcloud = async (ctx: ConnectorContext): Promise<SentRow> => {
+      const drafts = ctx.drafts;
+      const result = id.startsWith("apple-draft:")
+        ? await drafts.sendDraft(id, revision, smtp?.send)
+        : await drafts.sendImapDraft(id, revision, smtp?.send);
+      if (!result.success) {
+        throw new SendFailure(result.error ?? "The draft was not sent.", result.uncertain);
+      }
+      const draft = result.draft;
+      return {
+        draftId: id,
+        sent: true,
+        account: ctx.account,
+        ...(result.sentMessageId && { id: result.sentMessageId }),
+        ...(result.messageId && { messageId: result.messageId }),
+        ...(result.sentAt && { sentAt: result.sentAt }),
+        ...(draft && { to: displayAddresses(draft.to) }),
+        ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
+        ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
+        ...(draft && { subject: draft.subject }),
+        ...(result.warning && { warning: result.warning }),
+      };
     };
+    // When called from sendBatch, sendBatch already holds the iCloud serialization lock.
+    return smtp ? sendIcloud(needIcloud()) : runIcloud(sendIcloud);
   }
 
   /** How long after a batch's last send starts the inbox is checked for bounces. */
@@ -1868,38 +1997,39 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
   }
 
   async function icloudReports(since: number): Promise<Report[]> {
-    const ctx = needIcloud();
-    return ctx.withImap(async (client) => {
-      const lock = await client.getMailboxLock("INBOX");
-      try {
-        // SINCE is a date, not a time: the day before covers every time zone.
-        const found = await client.search(
-          {
-            since: new Date(since - 24 * 60 * 60 * 1000),
-            or: [{ from: "mailer-daemon" }, { from: "postmaster" }],
-          },
-          { uid: true }
-        );
-        const uids = (Array.isArray(found) ? found : []).slice(-REPORTS_CHECKED);
-        const reports: Report[] = [];
-        if (!uids.length) return reports;
-        for await (const message of client.fetch(
-          uids.join(","),
-          { internalDate: true, source: { maxLength: REPORT_BYTES } },
-          { uid: true }
-        )) {
-          const at = message.internalDate ? new Date(message.internalDate).getTime() : Date.now();
-          if (at < since - CLOCK_SKEW_MS || !message.source) continue;
-          reports.push({
-            id: encodeImapId(ctx.account, "INBOX", message.uid),
-            text: Buffer.from(message.source).toString("utf8"),
-          });
+    return runIcloud((ctx) =>
+      ctx.withImap(async (client) => {
+        const lock = await client.getMailboxLock("INBOX");
+        try {
+          // SINCE is a date, not a time: the day before covers every time zone.
+          const found = await client.search(
+            {
+              since: new Date(since - 24 * 60 * 60 * 1000),
+              or: [{ from: "mailer-daemon" }, { from: "postmaster" }],
+            },
+            { uid: true }
+          );
+          const uids = (Array.isArray(found) ? found : []).slice(-REPORTS_CHECKED);
+          const reports: Report[] = [];
+          if (!uids.length) return reports;
+          for await (const message of client.fetch(
+            uids.join(","),
+            { internalDate: true, source: { maxLength: REPORT_BYTES } },
+            { uid: true }
+          )) {
+            const at = message.internalDate ? new Date(message.internalDate).getTime() : Date.now();
+            if (at < since - CLOCK_SKEW_MS || !message.source) continue;
+            reports.push({
+              id: encodeImapId(ctx.account, "INBOX", message.uid),
+              text: Buffer.from(message.source).toString("utf8"),
+            });
+          }
+          return reports;
+        } finally {
+          lock.release();
         }
-        return reports;
-      } finally {
-        lock.release();
-      }
-    });
+      })
+    );
   }
 
   async function gmailReports(account: string, since: number): Promise<Report[]> {
@@ -1925,37 +2055,44 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     const ids = items.map((item) => item.draftId);
     const repeated = ids.find((id, index) => ids.indexOf(id) !== index);
     if (repeated) throw new Error(`${repeated} is in drafts twice.`);
+    const hasIcloud = items.some((item) => !parseGmailId(item.draftId));
     const started = Date.now();
-    const smtp = icloud?.drafts.openSmtpSession();
     const results: Array<SentRow | Record<string, unknown>> = [];
     let stoppedBy: string | undefined;
     let lastSend = started;
-    try {
-      for (const item of items) {
-        if (stoppedBy) {
-          results.push({
-            draftId: item.draftId,
-            sent: false,
-            notAttempted: `Not sent, because the outcome of ${stoppedBy} is uncertain. Check Sent for it, then send the rest.`,
-          });
-          continue;
+    const executeSends = async (smtp?: SmtpSession) => {
+      try {
+        for (const item of items) {
+          if (stoppedBy) {
+            results.push({
+              draftId: item.draftId,
+              sent: false,
+              notAttempted: `Not sent, because the outcome of ${stoppedBy} is uncertain. Check Sent for it, then send the rest.`,
+            });
+            continue;
+          }
+          try {
+            lastSend = Date.now();
+            results.push(await sendOne(item.draftId, item.revision, smtp));
+          } catch (error) {
+            const uncertain = error instanceof SendFailure && error.uncertain;
+            results.push({
+              draftId: item.draftId,
+              sent: false,
+              error: (error as Error).message,
+              ...(uncertain && { uncertain }),
+            });
+            if (uncertain) stoppedBy = item.draftId;
+          }
         }
-        try {
-          lastSend = Date.now();
-          results.push(await sendOne(item.draftId, item.revision, smtp));
-        } catch (error) {
-          const uncertain = error instanceof SendFailure && error.uncertain;
-          results.push({
-            draftId: item.draftId,
-            sent: false,
-            error: (error as Error).message,
-            ...(uncertain && { uncertain }),
-          });
-          if (uncertain) stoppedBy = item.draftId;
-        }
+      } finally {
+        smtp?.close();
       }
-    } finally {
-      smtp?.close();
+    };
+    if (hasIcloud) {
+      await runIcloud((ctx) => executeSends(ctx.drafts.openSmtpSession()));
+    } else {
+      await executeSends();
     }
     const sent = results.filter((row): row is SentRow => row.sent === true);
     let bounceError: string | undefined;
@@ -1995,19 +2132,20 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     },
     "write",
     async (args) => {
-      const results: unknown[] = [];
-      for (const id of args.ids as string[]) {
-        try {
-          const account = await accountOf(id);
-          results.push(
-            account.kind === "gmail"
+      const ids = args.ids as string[];
+      // Gmail updates run concurrently; iCloud updates stay serialized behind runIcloud.
+      const results = await Promise.all(
+        ids.map(async (id) => {
+          try {
+            const account = await accountOf(id);
+            return account.kind === "gmail"
               ? await updateGmail(account.name, id, args)
-              : await updateIcloud(id, args)
-          );
-        } catch (error) {
-          results.push({ id, error: (error as Error).message });
-        }
-      }
+              : await updateIcloud(id, args);
+          } catch (error) {
+            return { id, error: (error as Error).message };
+          }
+        })
+      );
       return { results };
     }
   );
@@ -2044,22 +2182,23 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
   }
 
   async function updateIcloud(id: string, args: any) {
-    const ctx = needIcloud();
-    checkIcloudId(id);
-    if (args.addLabels?.length || args.removeLabels?.length) {
-      throw new Error("iCloud mail has folders, not labels; use moveTo.");
-    }
-    if (args.read !== undefined) {
-      opResult(await (args.read ? imapMarkRead : imapMarkUnread)(id, ctx.imapDeps));
-    }
-    if (args.flagged !== undefined) {
-      opResult(await (args.flagged ? imapFlagMessage : imapUnflagMessage)(id, ctx.imapDeps));
-    }
-    if (!args.moveTo) return { id, updated: true };
-    const moved = opResult(
-      await imapMoveMessageById(id, await icloudFolderPath(args.moveTo), ctx.imapDeps)
-    );
-    return { id, updated: true, ...(moved.id && { newId: moved.id }) };
+    return runIcloud(async (ctx) => {
+      checkIcloudId(id);
+      if (args.addLabels?.length || args.removeLabels?.length) {
+        throw new Error("iCloud mail has folders, not labels; use moveTo.");
+      }
+      if (args.read !== undefined) {
+        opResult(await (args.read ? imapMarkRead : imapMarkUnread)(id, ctx.imapDeps));
+      }
+      if (args.flagged !== undefined) {
+        opResult(await (args.flagged ? imapFlagMessage : imapUnflagMessage)(id, ctx.imapDeps));
+      }
+      if (!args.moveTo) return { id, updated: true };
+      const moved = opResult(
+        await imapMoveMessageById(id, await icloudFolderPath(ctx, args.moveTo), ctx.imapDeps)
+      );
+      return { id, updated: true, ...(moved.id && { newId: moved.id }) };
+    });
   }
 
   tool(
@@ -2084,18 +2223,23 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       const [account] = accounts;
       if (args.action === "rename" && !args.newName) throw new Error("Give newName to rename.");
       if (account.kind === "icloud") {
-        const deps = needIcloud().imapDeps;
-        const result =
-          args.action === "create"
-            ? await imapCreateMailbox(args.name, deps)
-            : args.action === "rename"
-              ? await imapRenameMailbox(args.name, args.newName, deps)
-              : await imapDeleteMailbox(args.name, deps);
-        return { account: account.name, done: opResult(result).info };
+        return runIcloud(async (ctx) => {
+          const deps = ctx.imapDeps;
+          const result =
+            args.action === "create"
+              ? await imapCreateMailbox(args.name, deps)
+              : args.action === "rename"
+                ? await imapRenameMailbox(args.name, args.newName, deps)
+                : await imapDeleteMailbox(args.name, deps);
+          const done = opResult(result).info;
+          invalidateIcloudMailboxes(ctx);
+          return { account: account.name, done };
+        });
       }
       const { gmail } = needGmail();
       if (args.action === "create") {
         const { label } = await gmail.createLabel(account.name, { displayName: args.name });
+        invalidateGmailLabels(account.name);
         return { account: account.name, created: label.name };
       }
       const [labelId] = await gmail.labelIdsFor(account.name, [args.name]);
@@ -2104,9 +2248,11 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           labelId,
           displayName: args.newName,
         });
+        invalidateGmailLabels(account.name);
         return { account: account.name, renamed: label.name };
       }
       await gmail.deleteLabel(account.name, labelId);
+      invalidateGmailLabels(account.name);
       return { account: account.name, deleted: args.name };
     }
   );
@@ -2149,69 +2295,69 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           .describe("Rescan Sent for sending addresses and the inbox for custom-domain ones now."),
       },
       "write",
-      async (args) => {
-        const ctx = needIcloud();
-        if (args.primaryAddress || args.addAddresses?.length || args.removeAddresses?.length) {
-          await ctx.saveSettings(applySettingsUpdate(ctx.settings, args));
-        }
-        if (args.signature !== undefined) {
-          const from = args.signatureFrom ?? ctx.settings.primaryAddress;
-          const others = (await sendsAs(icloudAccount!, from)) ? [] : await gmailAddresses();
-          await ctx.saveSettings(applySignature(ctx.settings, from, args.signature, others));
-        }
-        if (args.displayName !== undefined) {
-          const from = args.displayNameFrom;
-          const others =
-            !from || (await sendsAs(icloudAccount!, from)) ? [] : await gmailAddresses();
-          await ctx.saveSettings(applyDisplayName(ctx.settings, args.displayName, from, others));
-        }
-        let discovery: { newlyAdded: string[]; suggested: string[] } | undefined;
-        let discoveryError: string | undefined;
-        const stale = !(
-          Date.now() - Date.parse(ctx.settings.discoveredAt ?? "") <
-          DISCOVERY_INTERVAL_MS
-        );
-        if (args.refresh || (stale && process.env.ICLOUD_MAIL_ADDRESS_DISCOVERY !== "off")) {
-          try {
-            const sent = await imapScanHeaders("sent", ["From"], ctx.imapDeps, 500);
-            const inbox = await imapScanHeaders(
-              "inbox",
-              ["Delivered-To", "X-Original-To", "To", "Cc"],
-              ctx.imapDeps,
-              300
-            );
-            const result = mergeDiscovered(
-              ctx.settings,
-              sent.flatMap((row) => addressesIn(row.From ?? "")),
-              inbox.flatMap((row) => Object.values(row).flatMap(addressesIn))
-            );
-            await ctx.saveSettings(result.settings);
-            discovery = { newlyAdded: result.added, suggested: result.suggested };
-          } catch (error) {
-            discoveryError = (error as Error).message;
+      async (args) =>
+        runIcloud(async (ctx) => {
+          if (args.primaryAddress || args.addAddresses?.length || args.removeAddresses?.length) {
+            await ctx.saveSettings(applySettingsUpdate(ctx.settings, args));
           }
-        }
-        const settings = ctx.settings;
-        const gmailNames = Object.entries(settings.displayNames ?? {}).filter(
-          ([address]) => !settings.addresses.some((item) => sameAddress(item, address))
-        );
-        return {
-          primaryAddress: settings.primaryAddress,
-          icloudAddresses: settings.addresses.map((address) => ({
-            address,
-            ...(displayNameFor(settings, address) && {
-              displayName: displayNameFor(settings, address),
+          if (args.signature !== undefined) {
+            const from = args.signatureFrom ?? ctx.settings.primaryAddress;
+            const others = (await sendsAs(icloudAccount!, from)) ? [] : await gmailAddresses();
+            await ctx.saveSettings(applySignature(ctx.settings, from, args.signature, others));
+          }
+          if (args.displayName !== undefined) {
+            const from = args.displayNameFrom;
+            const others =
+              !from || (await sendsAs(icloudAccount!, from)) ? [] : await gmailAddresses();
+            await ctx.saveSettings(applyDisplayName(ctx.settings, args.displayName, from, others));
+          }
+          let discovery: { newlyAdded: string[]; suggested: string[] } | undefined;
+          let discoveryError: string | undefined;
+          const stale = !(
+            Date.now() - Date.parse(ctx.settings.discoveredAt ?? "") <
+            DISCOVERY_INTERVAL_MS
+          );
+          if (args.refresh || (stale && process.env.ICLOUD_MAIL_ADDRESS_DISCOVERY !== "off")) {
+            try {
+              const sent = await imapScanHeaders("sent", ["From"], ctx.imapDeps, 500);
+              const inbox = await imapScanHeaders(
+                "inbox",
+                ["Delivered-To", "X-Original-To", "To", "Cc"],
+                ctx.imapDeps,
+                300
+              );
+              const result = mergeDiscovered(
+                ctx.settings,
+                sent.flatMap((row) => addressesIn(row.From ?? "")),
+                inbox.flatMap((row) => Object.values(row).flatMap(addressesIn))
+              );
+              await ctx.saveSettings(result.settings);
+              discovery = { newlyAdded: result.added, suggested: result.suggested };
+            } catch (error) {
+              discoveryError = (error as Error).message;
+            }
+          }
+          const settings = ctx.settings;
+          const gmailNames = Object.entries(settings.displayNames ?? {}).filter(
+            ([address]) => !settings.addresses.some((item) => sameAddress(item, address))
+          );
+          return {
+            primaryAddress: settings.primaryAddress,
+            icloudAddresses: settings.addresses.map((address) => ({
+              address,
+              ...(displayNameFor(settings, address) && {
+                displayName: displayNameFor(settings, address),
+              }),
+            })),
+            ...(gmailNames.length && {
+              gmailDisplayNames: Object.fromEntries(gmailNames),
             }),
-          })),
-          ...(gmailNames.length && {
-            gmailDisplayNames: Object.fromEntries(gmailNames),
-          }),
-          signatures: settings.signatures,
-          ...(settings.excluded.length && { removedByUser: settings.excluded }),
-          ...discovery,
-          ...(discoveryError && { discoveryError }),
-        };
-      }
+            signatures: settings.signatures,
+            ...(settings.excluded.length && { removedByUser: settings.excluded }),
+            ...discovery,
+            ...(discoveryError && { discoveryError }),
+          };
+        })
     );
   }
 
@@ -2222,34 +2368,42 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     "read",
     async () => {
       const status: Record<string, unknown> = {};
+      const tasks: Array<Promise<void>> = [];
       if (icloud) {
-        try {
-          await icloud.withImap((client) => client.noop());
-          const cfg = resolveSmtpConfig();
-          const smtp = icloud.tlsTransport({
-            host: cfg.host,
-            port: cfg.port,
-            secure: cfg.secure,
-            auth: { user: cfg.user, pass: cfg.pass },
-          });
-          try {
-            await smtp.verify();
-          } finally {
-            smtp.close();
-          }
-          status[icloud.account] = "ok";
-        } catch (error) {
-          status[icloud.account] = (error as Error).message;
-        }
+        tasks.push(
+          runIcloud(async (ctx) => {
+            await ctx.withImap((client) => client.noop());
+            const cfg = resolveSmtpConfig();
+            const smtp = ctx.tlsTransport({
+              host: cfg.host,
+              port: cfg.port,
+              secure: cfg.secure,
+              auth: { user: cfg.user, pass: cfg.pass },
+            });
+            try {
+              await smtp.verify();
+            } finally {
+              smtp.close();
+            }
+            status[ctx.account] = "ok";
+          }).catch((error) => {
+            status[icloud.account] = (error as Error).message;
+          })
+        );
       }
       for (const email of await gmailAccounts()) {
-        try {
-          await needGmail().gmail.profile(email);
-          status[email] = "ok";
-        } catch (error) {
-          status[email] = (error as Error).message;
-        }
+        tasks.push(
+          needGmail()
+            .gmail.profile(email)
+            .then(() => {
+              status[email] = "ok";
+            })
+            .catch((error) => {
+              status[email] = (error as Error).message;
+            })
+        );
       }
+      await Promise.all(tasks);
       return status;
     }
   );

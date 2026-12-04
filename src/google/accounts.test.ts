@@ -152,6 +152,102 @@ describe("GoogleAccounts", () => {
     ]);
   });
 
+  it("caches KV account loads within TTL and invalidates on writes", async () => {
+    const kv = memoryKv();
+    let loads = 0;
+    const baseStore = kvGoogleAccountStore(kv);
+    let now = 1_000_000;
+    const accounts = new GoogleAccounts({
+      config,
+      store: {
+        load: async () => {
+          loads++;
+          return baseStore.load();
+        },
+        save: baseStore.save,
+      },
+      key: importSecretKey(SECRET),
+      now: () => now,
+    });
+    await accounts.link({
+      email: "a@gmail.com",
+      sub: "1",
+      refreshToken: "r1",
+      accessToken: "at",
+      expiresIn: 3600,
+      scopes: [GMAIL_SCOPE, CALENDAR_SCOPE],
+    });
+    expect(loads).toBe(1);
+
+    // Repeated reads within 60s hit the in-memory cache (zero extra KV loads).
+    await Promise.all([
+      accounts.summaries(),
+      accounts.resolve(undefined, "gmail"),
+      accounts.accounts(),
+    ]);
+    expect(loads).toBe(1);
+
+    // After 60s TTL expires, next read reloads once (and concurrent calls coalesce).
+    now += 61_000;
+    await Promise.all([accounts.summaries(), accounts.accounts()]);
+    expect(loads).toBe(2);
+
+    // Writes update the cache immediately.
+    await accounts.setNickname("a@gmail.com", "work");
+    expect(loads).toBe(3);
+    expect(await accounts.resolve("work", "gmail")).toBe("a@gmail.com");
+    expect(loads).toBe(3);
+  });
+
+  it("reloads KV on stale cache miss in resolveAll and prevents stale in-flight loads from overwriting writes", async () => {
+    const kv = memoryKv();
+    const baseStore = kvGoogleAccountStore(kv);
+    let releaseStaleLoad: (() => void) | undefined;
+    let interceptNext = false;
+    const store = {
+      load: async () => {
+        const list = await baseStore.load();
+        if (interceptNext) {
+          interceptNext = false;
+          await new Promise<void>((resolve) => {
+            releaseStaleLoad = resolve;
+          });
+        }
+        return list;
+      },
+      save: baseStore.save,
+    };
+    const key = importSecretKey(SECRET);
+    const reader = new GoogleAccounts({ config, store, key });
+    const writer = new GoogleAccounts({ config, store: baseStore, key });
+
+    // Prime reader's cache with an empty list, then link an account in another isolate.
+    expect(await reader.accounts()).toEqual([]);
+    await writer.link({
+      email: "a@gmail.com",
+      sub: "1",
+      refreshToken: "r1",
+      accessToken: "at",
+      expiresIn: 3600,
+      scopes: [GMAIL_SCOPE, CALENDAR_SCOPE],
+    });
+    expect(await reader.resolve("a@gmail.com", "gmail")).toBe("a@gmail.com");
+
+    // Rename in another isolate; reader's cached resolveAll retries KV fresh on nickname miss.
+    await writer.setNickname("a@gmail.com", "personal");
+    expect(await reader.resolve("personal", "gmail")).toBe("a@gmail.com");
+
+    // Start a slow read on reader, then write a newer nickname before the slow read resolves.
+    reader.invalidateAccountsCache();
+    interceptNext = true;
+    const staleRead = reader.accounts();
+    await new Promise((r) => setTimeout(r, 0));
+    await reader.setNickname("a@gmail.com", "fresh");
+    releaseStaleLoad?.();
+    await staleRead;
+    expect(await reader.resolve("fresh", "gmail")).toBe("a@gmail.com");
+  });
+
   it("resolves the account a call addresses", async () => {
     const { accounts } = await linked();
     expect(await accounts.resolve(undefined, "gmail")).toBe("a@gmail.com");
