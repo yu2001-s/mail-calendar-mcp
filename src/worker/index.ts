@@ -9,6 +9,7 @@
  * iCloud Drafts mailbox and its send markers hold all durable draft state, so
  * only OAuth data, settings and sealed Google tokens need Worker storage.
  */
+import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import {
   AuthorizationError,
   CimdFetchError,
@@ -16,12 +17,15 @@ import {
   type OAuthHelpers,
 } from "@cloudflare/workers-oauth-provider";
 import { WorkerEntrypoint } from "cloudflare:workers";
+import type { GoogleAccounts } from "../google/accounts.js";
 import { isAllowedRedirect, parseRedirectList } from "../icloud/redirects.js";
-import { handleAccounts } from "./accounts.js";
+import { parseGmailId } from "../mail/ids.js";
+import { createConnectorServer } from "../mcp/server.js";
+import { edgeGoogleAccounts, handleAccounts } from "./accounts.js";
 import { consentPage, messagePage, retryPage } from "./consent.js";
 import { CONNECTOR_TITLE } from "../mcp/identity.js";
 import { homePage, privacyPage } from "./pages.js";
-import { handleDownload, handleUpload, type R2 } from "./uploads.js";
+import { handleDownload, handleUpload, workerUploads, type R2 } from "./uploads.js";
 import { OWNER_USER_ID, stampGrantId, withGrantHeader } from "./grants.js";
 import { PUBLIC_ORIGIN_HEADER } from "./session.js";
 import {
@@ -72,6 +76,115 @@ export interface Env {
   [key: string]: unknown;
 }
 
+const PURE_GOOGLE_TOOLS = new Set([
+  "set_account_nickname",
+  "calendar_list_calendars",
+  "calendar_list_events",
+  "calendar_get_event",
+  "calendar_create_event",
+  "calendar_update_event",
+  "calendar_delete_event",
+  "calendar_respond_to_event",
+  "calendar_find_free_time",
+]);
+
+function isGmailId(value: unknown): boolean {
+  return typeof value === "string" && parseGmailId(value) !== null;
+}
+
+async function allAreLinkedGoogleAccounts(
+  google: GoogleAccounts,
+  names: unknown
+): Promise<boolean> {
+  if (!Array.isArray(names) || !names.length) return false;
+  const linked = await google.accounts().catch(() => []);
+  if (!linked.length) return false;
+  return names.every((raw) => {
+    if (typeof raw !== "string") return false;
+    const wanted = raw.trim().toLowerCase();
+    if (wanted === "icloud") return false;
+    return linked.some(
+      (item) =>
+        item.email.toLowerCase() === wanted ||
+        (Boolean(item.nickname) && item.nickname!.toLowerCase() === wanted)
+    );
+  });
+}
+
+function cursorAccounts(cursor: unknown): string[] | null {
+  if (typeof cursor !== "string" || !cursor) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return Object.keys(parsed as Record<string, unknown>);
+    }
+  } catch {
+    // Let the tool itself report invalid cursors.
+  }
+  return null;
+}
+
+/**
+ * True when an MCP JSON-RPC tools/call only touches Gmail or Google Calendar
+ * (never iCloud IMAP/SMTP/settings/CardDAV) and can run directly in the edge
+ * Worker without hopping to the single US-East Durable Object.
+ */
+async function isPureGoogleEdgeCall(body: unknown, google: GoogleAccounts): Promise<boolean> {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const rpc = body as { method?: unknown; params?: { name?: unknown; arguments?: unknown } };
+  if (rpc.method !== "tools/call") return false;
+  const name = rpc.params?.name;
+  if (typeof name !== "string") return false;
+  if (PURE_GOOGLE_TOOLS.has(name)) return true;
+  const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+  switch (name) {
+    case "mail_read":
+    case "mail_get_attachment":
+      return isGmailId(args.id);
+    case "mail_delete_draft":
+      return isGmailId(args.draftId);
+    case "mail_update":
+      return Array.isArray(args.ids) && args.ids.length > 0 && args.ids.every(isGmailId);
+    case "mail_search": {
+      const fromCursor = cursorAccounts(args.cursor);
+      if (fromCursor) return allAreLinkedGoogleAccounts(google, fromCursor);
+      return allAreLinkedGoogleAccounts(google, args.accounts);
+    }
+    case "mail_list_folders":
+    case "mail_list_drafts":
+      return allAreLinkedGoogleAccounts(google, args.accounts);
+    default:
+      return false;
+  }
+}
+
+async function handleAtEdge(
+  request: Request,
+  parsedBody: unknown,
+  env: Env,
+  google: GoogleAccounts,
+  origin: string | undefined
+): Promise<Response> {
+  const server = await createConnectorServer(
+    { google },
+    {
+      websiteUrl: origin && `${origin}/`,
+      uploads: origin ? workerUploads(env, origin) : undefined,
+      skipInstructions: true,
+    }
+  );
+  const transport = new WebStandardStreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
+  try {
+    await server.connect(transport);
+    return await transport.handleRequest(request, { parsedBody });
+  } finally {
+    void server.close();
+  }
+}
+
 const mcpHandler = {
   async fetch(
     request: Request,
@@ -97,13 +210,25 @@ const mcpHandler = {
         { status: 500 }
       );
     }
+    const origin = publicOrigin(env, ctx.viaBinding ? undefined : request);
+    const google = edgeGoogleAccounts(env, origin);
+    if (google) {
+      let parsedBody: unknown;
+      try {
+        parsedBody = await request.clone().json();
+      } catch {
+        // Let the DO / transport return the standard JSON-RPC parse error.
+      }
+      if (parsedBody !== undefined && (await isPureGoogleEdgeCall(parsedBody, google))) {
+        return handleAtEdge(request, parsedBody, env, google, origin);
+      }
+    }
     // One instance for all accounts, created near iCloud's IMAP servers.
     const session = env.MAIL_SESSION.get(env.MAIL_SESSION.idFromName("icloud"), {
       locationHint: "enam",
     });
     const forwarded = withGrantHeader(request, ctx.props?.grantId);
     forwarded.headers.delete(PUBLIC_ORIGIN_HEADER);
-    const origin = publicOrigin(env, ctx.viaBinding ? undefined : request);
     if (origin) forwarded.headers.set(PUBLIC_ORIGIN_HEADER, origin);
     return session.fetch(forwarded);
   },

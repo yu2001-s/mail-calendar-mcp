@@ -434,14 +434,30 @@ function same(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
 
+const gmailCaches = new WeakMap<
+  GoogleAccounts,
+  {
+    sendAs: Map<string, { at: number; list: SendAs[] }>;
+    sentName: Map<string, { at: number; name?: string }>;
+  }
+>();
+
 export class Gmail {
-  private readonly sendAsCache = new Map<string, { at: number; list: SendAs[] }>();
-  private readonly sentNameCache = new Map<string, { at: number; name?: string }>();
+  private readonly sendAsCache: Map<string, { at: number; list: SendAs[] }>;
+  private readonly sentNameCache: Map<string, { at: number; name?: string }>;
 
   constructor(
     private readonly accounts: GoogleAccounts,
     private readonly options: GmailOptions = {}
-  ) {}
+  ) {
+    let cache = gmailCaches.get(accounts);
+    if (!cache) {
+      cache = { sendAs: new Map(), sentName: new Map() };
+      gmailCaches.set(accounts, cache);
+    }
+    this.sendAsCache = cache.sendAs;
+    this.sentNameCache = cache.sentName;
+  }
 
   private get(account: string, path: string, query: Record<string, unknown> = {}): Promise<any> {
     const url = new URL(`${API}/${path}`);

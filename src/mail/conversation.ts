@@ -54,29 +54,40 @@ function found(path: string, message: FetchMessageObject): Found {
   };
 }
 
+async function fetchFoundOnLocked(client: Client, path: string, uids: number[]): Promise<Found[]> {
+  if (!uids.length) return [];
+  const list: Found[] = [];
+  for await (const message of client.fetch(
+    uids.join(","),
+    { envelope: true, headers: ["references", "in-reply-to"] },
+    { uid: true }
+  )) {
+    list.push(found(path, message));
+  }
+  return list;
+}
+
 async function fetchFound(client: Client, path: string, uids: number[]): Promise<Found[]> {
   if (!uids.length) return [];
   const lock = await client.getMailboxLock(path);
   try {
-    const list: Found[] = [];
-    for await (const message of client.fetch(
-      uids.join(","),
-      { envelope: true, headers: ["references", "in-reply-to"] },
-      { uid: true }
-    )) {
-      list.push(found(path, message));
-    }
-    return list;
+    return await fetchFoundOnLocked(client, path, uids);
   } finally {
     lock.release();
   }
 }
 
-async function searchUids(client: Client, path: string, query: SearchObject): Promise<number[]> {
+async function searchAndFetch(
+  client: Client,
+  path: string,
+  query: SearchObject,
+  keepUid: (uid: number) => boolean
+): Promise<Found[]> {
   const lock = await client.getMailboxLock(path);
   try {
-    const uids = await client.search(query, { uid: true });
-    return Array.isArray(uids) ? uids : [];
+    const raw = await client.search(query, { uid: true });
+    const uids = (Array.isArray(raw) ? raw : []).filter(keepUid);
+    return await fetchFoundOnLocked(client, path, uids);
   } finally {
     lock.release();
   }
@@ -90,9 +101,10 @@ async function searchUids(client: Client, path: string, query: SearchObject): Pr
 export async function findConversation(
   client: Client,
   seed: { path: string; uid: number },
-  isOwn: (address: string) => boolean
+  isOwn: (address: string) => boolean,
+  mailboxes?: Mailbox[]
 ): Promise<{ messages: Array<{ path: string; uid: number }>; omitted: number }> {
-  const paths = imapFolderPaths((await client.list()) as Mailbox[], "all");
+  const paths = imapFolderPaths(mailboxes ?? ((await client.list()) as Mailbox[]), "all");
   if (!paths.includes(seed.path)) paths.push(seed.path);
   const [first] = await fetchFound(client, seed.path, [seed.uid]);
   if (!first) throw new Error(`The message is no longer in "${seed.path}".`);
@@ -127,11 +139,15 @@ export async function findConversation(
     if (!terms.length) break;
     let grew = false;
     for (const path of paths) {
-      const uids = (await searchUids(client, path, { or: terms })).filter(
+      // Hold one mailbox lock for both SEARCH and FETCH per folder instead of locking twice.
+      const candidates = await searchAndFetch(
+        client,
+        path,
+        { or: terms },
         (uid) => !members.has(key({ path, uid }))
       );
       // IMAP matches substrings, so each candidate is checked in full.
-      for (const item of await fetchFound(client, path, uids)) {
+      for (const item of candidates) {
         if (!linked(item) && !sameTopic(item)) continue;
         members.set(key(item), item);
         for (const id of [item.messageId, ...item.answers]) {

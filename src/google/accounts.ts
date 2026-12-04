@@ -24,6 +24,8 @@ const SERVICE_NAMES: Record<GoogleService, string> = { gmail: "Gmail", calendar:
 
 /** Refresh access tokens this long before Google expires them. */
 const EXPIRY_MARGIN_MS = 5 * 60 * 1000;
+/** How long the linked-accounts KV list is cached in isolate memory. */
+const ACCOUNTS_CACHE_TTL_MS = 60 * 1000;
 /** Gmail recommends at most 50 calls per batch. */
 const BATCH_SIZE = 50;
 
@@ -140,6 +142,9 @@ export class GoogleAccounts {
   private readonly now: () => number;
   private readonly tokens = new Map<string, { token: string; expiresAt: number }>();
   private readonly refreshing = new Map<string, Promise<string>>();
+  private accountsCache?: { at: number; list: StoredGoogleAccount[] };
+  private accountsLoading?: Promise<StoredGoogleAccount[]>;
+  private accountsGen = 0;
 
   constructor(private readonly options: GoogleAccountsOptions) {
     this.manageUrl = options.manageUrl ?? "/accounts";
@@ -148,9 +153,37 @@ export class GoogleAccounts {
     this.now = options.now ?? Date.now;
   }
 
-  /** The linked accounts, read fresh from storage. */
-  accounts(): Promise<StoredGoogleAccount[]> {
-    return this.options.store.load();
+  /** Drop the in-memory accounts cache so the next call reads storage fresh. */
+  invalidateAccountsCache(): void {
+    this.accountsGen += 1;
+    this.accountsCache = undefined;
+    this.accountsLoading = undefined;
+  }
+
+  /** The linked accounts, cached in memory for a short TTL and invalidated on writes. */
+  accounts(fresh = false): Promise<StoredGoogleAccount[]> {
+    if (
+      !fresh &&
+      this.accountsCache &&
+      this.now() - this.accountsCache.at < ACCOUNTS_CACHE_TTL_MS
+    ) {
+      return Promise.resolve(this.accountsCache.list.map((account) => ({ ...account })));
+    }
+    if (!fresh && this.accountsLoading) {
+      return this.accountsLoading.then((list) => list.map((account) => ({ ...account })));
+    }
+    const gen = this.accountsGen;
+    const load = this.options.store.load().then((list) => {
+      if (gen === this.accountsGen) {
+        this.accountsCache = { at: this.now(), list };
+      }
+      return list;
+    });
+    const tracked = load.finally(() => {
+      if (this.accountsLoading === tracked) this.accountsLoading = undefined;
+    });
+    this.accountsLoading = tracked;
+    return tracked.then((list) => list.map((account) => ({ ...account })));
   }
 
   async summaries(): Promise<GoogleAccountSummary[]> {
@@ -167,7 +200,7 @@ export class GoogleAccounts {
   /** Add an account, or replace the tokens of one linked before. */
   async link(tokens: LinkedTokens): Promise<void> {
     const key = await this.options.key;
-    const existing = await this.accounts();
+    const existing = await this.accounts(true);
     // Linking an account again keeps its nickname.
     const nickname = existing.find((account) => same(account.email, tokens.email))?.nickname;
     const accounts = existing.filter((account) => !same(account.email, tokens.email));
@@ -181,6 +214,9 @@ export class GoogleAccounts {
     });
     accounts.sort((a, b) => a.email.localeCompare(b.email));
     await this.options.store.save(accounts);
+    this.accountsGen += 1;
+    this.accountsLoading = undefined;
+    this.accountsCache = { at: this.now(), list: accounts };
     this.tokens.set(tokens.email, {
       token: tokens.accessToken,
       expiresAt: this.now() + tokens.expiresIn * 1000,
@@ -190,7 +226,7 @@ export class GoogleAccounts {
   /** Set or, with "", clear the nickname of the account `account` (address or nickname) names. */
   async setNickname(account: string, value: string): Promise<GoogleAccountSummary> {
     const nickname = normalizeNickname(value);
-    const accounts = await this.accounts();
+    const accounts = await this.accounts(true);
     const found = accounts.find((item) => names(item, account));
     if (!found) {
       throw new Error(
@@ -204,15 +240,22 @@ export class GoogleAccounts {
     if (nickname) found.nickname = nickname;
     else delete found.nickname;
     await this.options.store.save(accounts);
+    this.accountsGen += 1;
+    this.accountsLoading = undefined;
+    this.accountsCache = { at: this.now(), list: accounts };
     return (await this.summaries()).find((item) => item.email === found.email)!;
   }
 
   /** Remove an account and revoke its access at Google. */
   async unlink(email: string): Promise<boolean> {
-    const accounts = await this.accounts();
+    const accounts = await this.accounts(true);
     const found = accounts.find((account) => names(account, email));
     if (!found) return false;
-    await this.options.store.save(accounts.filter((account) => account !== found));
+    const remaining = accounts.filter((account) => account !== found);
+    await this.options.store.save(remaining);
+    this.accountsGen += 1;
+    this.accountsLoading = undefined;
+    this.accountsCache = { at: this.now(), list: remaining };
     this.tokens.delete(found.email);
     const refreshToken = await open(await this.options.key, found.refreshToken, found.email).catch(
       () => undefined
@@ -233,11 +276,19 @@ export class GoogleAccounts {
     service: GoogleService,
     single = false
   ): Promise<string[]> {
-    const accounts = await this.accounts();
+    let accounts = await this.accounts();
+    const scope = SERVICE_SCOPES[service];
+    const cacheMiss =
+      !accounts.length ||
+      (account
+        ? !accounts.some((item) => names(item, account) && item.scopes.includes(scope))
+        : !accounts.some((item) => item.scopes.includes(scope)));
+    if (cacheMiss) {
+      accounts = await this.accounts(true);
+    }
     if (!accounts.length) {
       throw new Error(`No Google account is linked. The user can link one at ${this.manageUrl}.`);
     }
-    const scope = SERVICE_SCOPES[service];
     if (account) {
       const found = accounts.find((item) => names(item, account));
       if (!found) {
@@ -280,7 +331,10 @@ export class GoogleAccounts {
   }
 
   private async refresh(email: string): Promise<string> {
-    const account = (await this.accounts()).find((item) => same(item.email, email));
+    let account = (await this.accounts()).find((item) => same(item.email, email));
+    if (!account) {
+      account = (await this.accounts(true)).find((item) => same(item.email, email));
+    }
     if (!account) throw new Error(`"${email}" is no longer a linked Google account.`);
     const refreshToken = await open(await this.options.key, account.refreshToken, account.email);
     try {

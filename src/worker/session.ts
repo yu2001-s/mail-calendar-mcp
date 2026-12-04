@@ -180,6 +180,20 @@ export class MailSession {
     const origin = request.headers.get(PUBLIC_ORIGIN_HEADER) ?? undefined;
     const icloud = this.env.ICLOUD_MAIL_PREFERENCES ? this.connector() : undefined;
     await icloud?.refresh();
+    let parsedBody: unknown;
+    let skipInstructions = false;
+    if (request.method === "POST") {
+      try {
+        parsedBody = await request.clone().json();
+        const method =
+          parsedBody && typeof parsedBody === "object" && !Array.isArray(parsedBody)
+            ? (parsedBody as { method?: unknown }).method
+            : undefined;
+        skipInstructions = typeof method === "string" && method !== "initialize";
+      } catch {
+        // Malformed JSON is handled by the MCP transport below.
+      }
+    }
     const server = await createConnectorServer(
       {
         icloud,
@@ -191,6 +205,7 @@ export class MailSession {
         uploads: origin ? workerUploads(this.env, origin) : undefined,
         mailListeners: this.mailWatcher(),
         mailListenGrant: grantFromHeader(request),
+        skipInstructions,
       }
     );
     const transport = new WebStandardStreamableHTTPServerTransport({
@@ -199,7 +214,10 @@ export class MailSession {
     });
     try {
       await server.connect(transport);
-      return await transport.handleRequest(request);
+      return await transport.handleRequest(
+        request,
+        parsedBody !== undefined ? { parsedBody } : undefined
+      );
     } finally {
       // Closes this request's MCP server only; the IMAP connection stays open.
       void server.close();

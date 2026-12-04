@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { importSecretKey, seal } from "@/google/crypto.js";
+import { CALENDAR_SCOPE, GMAIL_SCOPE } from "@/google/oauth.js";
 import { AgentMcp, type Env } from "@/worker/index.js";
 import { PUBLIC_ORIGIN_HEADER } from "@/worker/session.js";
 
@@ -104,5 +106,172 @@ describe("AgentMcp", () => {
       expect((await agent.fetch(call(path))).status, path).toBe(404);
     }
     expect(received).toHaveLength(0);
+  });
+});
+
+describe("edge Worker fast path for pure Google calls", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  async function edgeSetup() {
+    const secret = "0123456789abcdef0123456789abcdef";
+    const key = await importSecretKey(secret);
+    const sealed = await seal(key, "refresh-tok", "work@gmail.com");
+    const kvData = new Map<string, string>([
+      [
+        "google-accounts:v1",
+        JSON.stringify({
+          version: 1,
+          accounts: [
+            {
+              email: "work@gmail.com",
+              nickname: "work",
+              sub: "1",
+              scopes: [GMAIL_SCOPE, CALENDAR_SCOPE],
+              addedAt: "2026-10-01T00:00:00Z",
+              refreshToken: sealed,
+            },
+          ],
+        }),
+      ],
+    ]);
+    const OAUTH_KV = {
+      async get(k: string) {
+        return kvData.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        kvData.set(k, v);
+      },
+      async delete(k: string) {
+        kvData.delete(k);
+      },
+    };
+    vi.stubGlobal("CONNECTOR_VERSION", "0.0.0");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("oauth2.googleapis.com/token")) {
+          return Response.json({ access_token: "at-1", expires_in: 3600 });
+        }
+        if (url.includes("/calendar/v3/users/me/calendarList")) {
+          return Response.json({
+            items: [{ id: "work@gmail.com", primary: true, selected: true, summary: "Work" }],
+          });
+        }
+        if (url.includes("/gmail/v1/users/me/labels")) {
+          return Response.json({ labels: [{ id: "INBOX", name: "INBOX", type: "system" }] });
+        }
+        if (url.includes("/gmail/v1/users/me/messages/m1")) {
+          return Response.json({
+            id: "m1",
+            threadId: "t1",
+            labelIds: ["INBOX"],
+            payload: {
+              mimeType: "text/plain",
+              headers: [
+                { name: "From", value: "Amy <amy@example.com>" },
+                { name: "To", value: "work@gmail.com" },
+                { name: "Subject", value: "Edge test" },
+              ],
+              body: { data: Buffer.from("Direct from edge!").toString("base64url") },
+            },
+          });
+        }
+        if (url.includes("/gmail/v1/users/me/messages?")) {
+          return Response.json({ messages: [] });
+        }
+        throw new Error(`Unexpected edge fetch: ${url}`);
+      })
+    );
+    return entrypoint({
+      OAUTH_KV: OAUTH_KV as never,
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "csec",
+      CONNECTOR_SECRET_KEY: secret,
+    });
+  }
+
+  const rpc = (method: string, params: Record<string, unknown> = {}) =>
+    call("/mcp", {
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+
+  it("handles pure Google Calendar and Gmail calls at the edge without touching MAIL_SESSION DO", async () => {
+    const { agent, received } = await edgeSetup();
+
+    const calRes = await agent.fetch(
+      rpc("tools/call", { name: "calendar_list_calendars", arguments: {} })
+    );
+    expect(calRes.status).toBe(200);
+    const calBody = (await calRes.json()) as any;
+    expect(JSON.parse(calBody.result.content[0].text).calendars[0].id).toBe("work@gmail.com");
+    expect(received).toHaveLength(0);
+
+    const readRes = await agent.fetch(
+      rpc("tools/call", { name: "mail_read", arguments: { id: "gmail:m:work@gmail.com:m1" } })
+    );
+    expect(readRes.status).toBe(200);
+    const readBody = (await readRes.json()) as any;
+    expect(JSON.parse(readBody.result.content[0].text).body).toBe("Direct from edge!");
+    expect(received).toHaveLength(0);
+
+    // Pure Gmail search by nickname also runs directly at the edge.
+    const searchRes = await agent.fetch(
+      rpc("tools/call", { name: "mail_search", arguments: { accounts: ["work"], unread: true } })
+    );
+    expect(searchRes.status).toBe(200);
+    expect(received).toHaveLength(0);
+  });
+
+  it("still forwards iCloud, mixed-account, and tools/list calls to MAIL_SESSION DO", async () => {
+    const { agent, received } = await edgeSetup();
+
+    await agent.fetch(rpc("tools/list"));
+    await agent.fetch(
+      rpc("tools/call", { name: "mail_search", arguments: { accounts: ["iCloud"] } })
+    );
+    await agent.fetch(rpc("tools/call", { name: "mail_search", arguments: { unread: true } }));
+    // Malformed gmail:* IDs must not route to the edge Worker.
+    await agent.fetch(rpc("tools/call", { name: "mail_read", arguments: { id: "gmail:bad" } }));
+    expect(received).toHaveLength(4);
+  });
+
+  it("resets edgeGoogleAccounts manageUrl for binding calls and isolates secret key rotation", async () => {
+    const { edgeGoogleAccounts } = await import("./accounts.js");
+    const kv = new Map<string, string>();
+    const OAUTH_KV = {
+      get: async (k: string) => kv.get(k) ?? null,
+      put: async (k: string, v: string) => {
+        kv.set(k, v);
+      },
+      delete: async (k: string) => {
+        kv.delete(k);
+      },
+      list: async () => ({ keys: [] }),
+    };
+    const baseEnv = {
+      OAUTH_KV: OAUTH_KV as never,
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "csec-1",
+      CONNECTOR_SECRET_KEY: Buffer.alloc(32, 1).toString("base64"),
+    } as never;
+
+    const first = edgeGoogleAccounts(baseEnv, "https://public.example");
+    expect(first?.manageUrl).toBe("https://public.example/accounts");
+    const viaBinding = edgeGoogleAccounts(baseEnv, undefined);
+    expect(viaBinding).toBe(first);
+    expect(viaBinding?.manageUrl).toBe("/accounts");
+
+    // Rotating a same-length secret produces a fresh GoogleAccounts instance.
+    const rotatedEnv = {
+      ...(baseEnv as object),
+      CONNECTOR_SECRET_KEY: Buffer.alloc(32, 2).toString("base64"),
+    } as never;
+    const rotated = edgeGoogleAccounts(rotatedEnv, undefined);
+    expect(rotated).not.toBe(first);
   });
 });

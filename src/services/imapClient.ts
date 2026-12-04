@@ -1216,6 +1216,44 @@ function formatAddresses(addresses?: ImapAddress[]): string[] {
     );
 }
 
+function toMessageResource(
+  id: string,
+  account: string,
+  path: string,
+  msg: ImapMessage,
+  includeRawMime: boolean
+): MessageResource {
+  const attachments = msg.bodyStructure
+    ? collectAttachments(msg.bodyStructure).map((attachment, index) => ({
+        id: `${id}#${attachment.part || index}`,
+        name: attachment.filename,
+        mimeType: attachment.mimeType,
+        size: attachment.size,
+      }))
+    : [];
+  return {
+    messageId: id,
+    rfcMessageId: msg.envelope?.messageId ? normalizeMessageId(msg.envelope.messageId) : undefined,
+    account,
+    mailbox: path,
+    from: formatAddresses(msg.envelope?.from),
+    replyTo: formatAddresses(msg.envelope?.replyTo),
+    to: formatAddresses(msg.envelope?.to),
+    cc: formatAddresses(msg.envelope?.cc),
+    bcc: formatAddresses(msg.envelope?.bcc),
+    subject: msg.envelope?.subject || "(no subject)",
+    date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : undefined,
+    textBody: extractTextBody(msg.source ?? "") ?? "",
+    htmlBody: extractHtmlBody(msg.source ?? "") ?? undefined,
+    attachments,
+    flags: {
+      isRead: msg.flags?.has("\\Seen") ?? false,
+      isFlagged: msg.flags?.has("\\Flagged") ?? false,
+    },
+    ...(includeRawMime ? { rawMime: msg.source ? msg.source.toString() : "" } : {}),
+  };
+}
+
 /**
  * Fetch a complete provider-neutral message resource in one IMAP operation.
  * Source is always fetched because bodies require MIME decoding, but it is only
@@ -1240,39 +1278,46 @@ export async function imapReadMessage(
         error: `IMAP message UID ${ref.uid} not found in "${ref.path}".`,
       };
     }
-    const attachments = msg.bodyStructure
-      ? collectAttachments(msg.bodyStructure).map((attachment, index) => ({
-          id: `${id}#${attachment.part || index}`,
-          name: attachment.filename,
-          mimeType: attachment.mimeType,
-          size: attachment.size,
-        }))
-      : [];
-    const message: MessageResource = {
-      messageId: id,
-      rfcMessageId: msg.envelope?.messageId
-        ? normalizeMessageId(msg.envelope.messageId)
-        : undefined,
-      account: ref.account,
-      mailbox: ref.path,
-      from: formatAddresses(msg.envelope?.from),
-      replyTo: formatAddresses(msg.envelope?.replyTo),
-      to: formatAddresses(msg.envelope?.to),
-      cc: formatAddresses(msg.envelope?.cc),
-      bcc: formatAddresses(msg.envelope?.bcc),
-      subject: msg.envelope?.subject || "(no subject)",
-      date: msg.envelope?.date ? new Date(msg.envelope.date).toISOString() : undefined,
-      textBody: extractTextBody(msg.source ?? "") ?? "",
-      htmlBody: extractHtmlBody(msg.source ?? "") ?? undefined,
-      attachments,
-      flags: {
-        isRead: msg.flags?.has("\\Seen") ?? false,
-        isFlagged: msg.flags?.has("\\Flagged") ?? false,
-      },
-      ...(includeRawMime ? { rawMime: msg.source ? msg.source.toString() : "" } : {}),
+    return {
+      success: true,
+      message: toMessageResource(id, ref.account, ref.path, msg, includeRawMime),
     };
-    return { success: true, message };
   });
+}
+
+/**
+ * Fetch many messages on an open IMAP client, grouped by folder so each folder
+ * takes one mailbox lock and one batched UID FETCH instead of N serial fetches.
+ */
+export async function imapReadMessagesOnClient(
+  client: ImapClientLike,
+  account: string,
+  items: Array<{ path: string; uid: number }>,
+  includeRawMime = false
+): Promise<Map<string, MessageResource>> {
+  const byFolder = new Map<string, number[]>();
+  for (const item of items) {
+    const list = byFolder.get(item.path) ?? [];
+    if (!list.includes(item.uid)) list.push(item.uid);
+    byFolder.set(item.path, list);
+  }
+  const out = new Map<string, MessageResource>();
+  for (const [path, uids] of byFolder) {
+    const lock = await client.getMailboxLock(path);
+    try {
+      for await (const msg of client.fetch(
+        uids.join(","),
+        { envelope: true, source: true, flags: true, bodyStructure: true },
+        { uid: true }
+      )) {
+        const id = encodeImapId(account, path, msg.uid);
+        out.set(id, toMessageResource(id, account, path, msg, includeRawMime));
+      }
+    } finally {
+      lock.release();
+    }
+  }
+  return out;
 }
 
 /** Normalize an RFC822 Message-ID for backend-independent matching: trim and
