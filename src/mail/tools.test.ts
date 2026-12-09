@@ -191,6 +191,25 @@ function fakeIcloud() {
       recorded.push(["createDraft", input]);
       return { success: true, draft: draft(input) };
     },
+    async updateDraft(id: string, update: any) {
+      const current = draft({
+        from: "peter@poieti.com",
+        to: ["amy@example.com"],
+        body: "Old\n\n> Quoted",
+      });
+      const resolved = update.resolveContent ? update.resolveContent(current) : {};
+      recorded.push(["updateDraft", [id, { ...update, ...resolved, resolveContent: undefined }]]);
+      return {
+        success: true,
+        draft: {
+          ...current,
+          ...(update.subject !== undefined && { subject: update.subject }),
+          ...resolved,
+          draftId: id,
+          revision: "r2",
+        },
+      };
+    },
     async sendDraft(id: string, revision: string, send?: unknown) {
       recorded.push(["sendDraft", [id, revision]]);
       if (send) sessionSends.push(id);
@@ -830,5 +849,140 @@ describe("mail tools", () => {
     // One batched source fetch per folder in the thread, never N serial fetchOne calls.
     expect(sourceFetches.length).toBeLessThanOrEqual(2);
     expect(sourceFetches.every((f) => f.range.length > 0)).toBe(true);
+  });
+
+  it("reports appended signature on mail_send_direct, drafts, and inline-edited sends, and omits it when skipped", async () => {
+    // Direct iCloud send: returns signature when appended.
+    const directIcloud = await call("mail_send_direct", {
+      to: ["amy@example.com"],
+      subject: "Hi",
+      body: "Body text",
+    });
+    expect(directIcloud.signature).toBe("Peter");
+
+    // Direct iCloud send with includeSignature: false -> omits signature.
+    const directOptOut = await call("mail_send_direct", {
+      to: ["amy@example.com"],
+      subject: "Hi",
+      body: "Body text",
+      includeSignature: false,
+    });
+    expect(directOptOut.signature).toBeUndefined();
+
+    // Direct iCloud send when signature is already present -> omits signature.
+    const directAlreadySigned = await call("mail_send_direct", {
+      to: ["amy@example.com"],
+      subject: "Hi",
+      body: "Body text\n\nPeter",
+    });
+    expect(directAlreadySigned.signature).toBeUndefined();
+
+    // Direct Gmail send: returns signature when configured, omits when address has none or opted out.
+    const directGmail = await call("mail_send_direct", {
+      from: ME,
+      to: ["amy@example.com"],
+      subject: "Hi",
+      body: "Body text",
+    });
+    expect(directGmail.signature).toBe("Me via Gmail");
+
+    const directGmailOptOut = await call("mail_send_direct", {
+      from: ME,
+      to: ["amy@example.com"],
+      subject: "Hi",
+      body: "Body text",
+      includeSignature: false,
+    });
+    expect(directGmailOptOut.signature).toBeUndefined();
+
+    const directNoSavedSig = await call("mail_send_direct", {
+      from: WORK,
+      to: ["amy@example.com"],
+      subject: "Hi",
+      body: "Body text",
+    });
+    expect(directNoSavedSig.signature).toBeUndefined();
+
+    // Single mail_create_draft surfaces signature when appended and omits when already present.
+    const signedDraft = await call("mail_create_draft", {
+      to: ["amy@example.com"],
+      subject: "Draft",
+      body: "Hello",
+    });
+    expect(signedDraft.signature).toBe("Peter");
+
+    const dedupedDraft = await call("mail_create_draft", {
+      to: ["amy@example.com"],
+      subject: "Draft",
+      body: "Hello\n\nPeter",
+    });
+    expect(dedupedDraft.signature).toBeUndefined();
+
+    // Batch mail_create_draft only reports signatures that were actually appended.
+    const batchDeduped = await call("mail_create_draft", {
+      messages: [
+        { to: ["amy@example.com"], subject: "Already signed", body: "Hello\n\nPeter" },
+        {
+          from: ME,
+          to: ["bob@example.com"],
+          subject: "Opt out",
+          body: "Hi",
+          includeSignature: false,
+        },
+      ],
+    });
+    expect(batchDeduped.signatures).toBeUndefined();
+    expect(batchDeduped.drafts[0].signature).toBeUndefined();
+
+    // mail_update_draft reports signature on body updates, omits when unchanged/opted out.
+    const updatedBody = await call("mail_update_draft", {
+      draftId: "apple-draft:new",
+      revision: "r1",
+      body: "Revised text",
+    });
+    expect(updatedBody.signature).toBe("Peter");
+
+    const updatedSubjectOnly = await call("mail_update_draft", {
+      draftId: "apple-draft:new",
+      revision: "r1",
+      subject: "New subject",
+    });
+    expect(updatedSubjectOnly.signature).toBeUndefined();
+
+    const updatedGmailBody = await call("mail_update_draft", {
+      draftId: `gmail:d:${ME}:d1`,
+      revision: "dm1",
+      body: "Updated Gmail body",
+    });
+    expect(updatedGmailBody.signature).toBe("Me via Gmail");
+
+    // mail_send with inline body edits reports signature; plain sendOne does not.
+    const editedSend = await call("mail_send", {
+      draftId: "apple-draft:new",
+      revision: "r1",
+      body: "Final body",
+    });
+    expect(editedSend.signature).toBe("Peter");
+
+    const editedSendOptOut = await call("mail_send", {
+      draftId: "apple-draft:new",
+      revision: "r1",
+      body: "Final body",
+      includeSignature: false,
+    });
+    expect(editedSendOptOut.signature).toBeUndefined();
+
+    const plainSend = await call("mail_send", {
+      draftId: "apple-draft:new",
+      revision: "r1",
+    });
+    expect(plainSend.signature).toBeUndefined();
+
+    const editedGmailSend = await call("mail_send", {
+      draftId: `gmail:d:${ME}:d1`,
+      revision: "dm1",
+      body: "Final Gmail body",
+    });
+    expect(editedGmailSend.signature).toBe("Me via Gmail");
   });
 });
