@@ -27,7 +27,7 @@ import {
   mergeDiscovered,
   sameAddress,
 } from "../icloud/settings.js";
-import { signatureFor, withSignature } from "../icloud/signature.js";
+import { applySignatureToMail } from "../icloud/signature.js";
 import { nullAsAbsent, registerTool, toolResult, type ToolAnnotations } from "../mcp/tooling.js";
 import {
   uploadRefShape,
@@ -401,13 +401,14 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     return lists.flat();
   }
 
-  function signed<T extends { body?: string; htmlBody?: string | null }>(
+  function applySigned<T extends { body?: string; htmlBody?: string | null }>(
     mail: T,
     from: string,
     includeSignature?: boolean
-  ): T {
+  ): { mail: T; signature?: string } {
     const preferences = icloud?.settings ?? { signatures: {} };
-    return withSignature({ ...mail, from, includeSignature }, preferences, from) as unknown as T;
+    const result = applySignatureToMail({ ...mail, from, includeSignature }, preferences, from);
+    return { mail: result.mail as unknown as T, signature: result.signature };
   }
 
   // ---------------------------------------------------------------- Views
@@ -1289,12 +1290,13 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         try {
           // The bodies are what the caller wrote; leaving them out keeps the result short.
           const draft = await createDraft(message);
+          const appliedSignature: string | undefined = draft.signature;
           delete draft.body;
           delete draft.htmlBody;
+          delete draft.signature;
           drafts.push(draft);
           const from = addressesIn(draft.from)[0];
-          const signature = from && message.includeSignature !== false && signatureOf(from);
-          if (signature) signatures[from] = signature;
+          if (from && appliedSignature) signatures[from] = appliedSignature;
         } catch (error) {
           drafts.push({ index, error: (error as Error).message });
         }
@@ -1324,16 +1326,15 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       : createGmailDraft(account.name, args);
   }
 
-  /** The signature saved for an address, as drafts from it get. */
-  function signatureOf(address: string): string | undefined {
-    return signatureFor(icloud?.settings ?? { signatures: {} }, address);
-  }
-
   async function buildIcloudComposeInput(args: any, files: any[] | undefined) {
     const ctx = needIcloud();
     const from = icloudSender(args.from);
-    const sign = <T extends { body?: string; htmlBody?: string | null }>(mail: T) =>
-      signed(mail, from, args.includeSignature);
+    let signature: string | undefined;
+    const sign = <T extends { body?: string; htmlBody?: string | null }>(mail: T) => {
+      const result = applySigned(mail, from, args.includeSignature);
+      signature ??= result.signature;
+      return result.mail;
+    };
     if (args.replyTo) {
       checkIcloudId(args.replyTo);
       const preview = await ctx.drafts.previewReply(
@@ -1349,14 +1350,19 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         throw new Error(preview.error ?? "Could not prepare reply.");
       }
       return {
-        ...preview.reply,
-        from,
-        ...(args.to?.length && { to: args.to }),
-        ...(args.cc?.length && { cc: args.cc }),
-        ...(args.bcc?.length && { bcc: args.bcc }),
-        ...(args.subject && { subject: args.subject }),
-        ...(args.htmlBody && { htmlBody: sign({ htmlBody: args.htmlBody }).htmlBody ?? undefined }),
-        ...(files?.length && { attachments: files }),
+        input: {
+          ...preview.reply,
+          from,
+          ...(args.to?.length && { to: args.to }),
+          ...(args.cc?.length && { cc: args.cc }),
+          ...(args.bcc?.length && { bcc: args.bcc }),
+          ...(args.subject && { subject: args.subject }),
+          ...(args.htmlBody && {
+            htmlBody: sign({ htmlBody: args.htmlBody }).htmlBody ?? undefined,
+          }),
+          ...(files?.length && { attachments: files }),
+        },
+        signature,
       };
     }
     // The signature belongs to the new text, above a forwarded message.
@@ -1368,22 +1374,29 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         })
       : undefined;
     return {
-      from,
-      to: args.to ?? [],
-      cc: args.cc,
-      bcc: args.bcc,
-      subject: args.subject || forward?.subject || "",
-      body: forward?.body ?? content.body ?? "",
-      htmlBody: (forward ? forward.htmlBody : content.htmlBody) ?? undefined,
-      attachments: [...(forward?.files ?? []), ...(files ?? [])],
+      input: {
+        from,
+        to: args.to ?? [],
+        cc: args.cc,
+        bcc: args.bcc,
+        subject: args.subject || forward?.subject || "",
+        body: forward?.body ?? content.body ?? "",
+        htmlBody: (forward ? forward.htmlBody : content.htmlBody) ?? undefined,
+        attachments: [...(forward?.files ?? []), ...(files ?? [])],
+      },
+      signature,
     };
   }
 
   async function createIcloudDraft(args: any) {
     return runIcloud((ctx) =>
-      icloudFiles(args.attachments, async (files) =>
-        icloudDraftResult(await ctx.drafts.createDraft(await buildIcloudComposeInput(args, files)))
-      )
+      icloudFiles(args.attachments, async (files) => {
+        const { input, signature } = await buildIcloudComposeInput(args, files);
+        return {
+          ...icloudDraftResult(await ctx.drafts.createDraft(input)),
+          ...(signature && { signature }),
+        };
+      })
     );
   }
 
@@ -1406,7 +1419,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     await refreshSettings();
     const { gmail } = needGmail();
     const signer = args.from ?? (await gmailDefaultAddress(account));
-    const content = signed(
+    const { mail: content, signature } = applySigned(
       { body: args.body, htmlBody: args.htmlBody },
       signer,
       args.includeSignature
@@ -1428,7 +1441,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         quote: args.quoteOriginal ?? true,
         forwardOf,
       });
-      return gmailDraftById(account, draft.id);
+      return { ...(await gmailDraftById(account, draft.id)), ...(signature && { signature }) };
     });
   }
 
@@ -1483,9 +1496,9 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
             )
           )[0] ??
           account.name;
-        const content: { body?: string; htmlBody?: string | null } = hasBody
-          ? signed({ body: args.body, htmlBody: args.htmlBody }, signer, args.includeSignature)
-          : {};
+        const { mail: content, signature } = hasBody
+          ? applySigned({ body: args.body, htmlBody: args.htmlBody }, signer, args.includeSignature)
+          : { mail: {} as { body?: string; htmlBody?: string | null }, signature: undefined };
         return gmailFiles(args.attachmentsToAdd, async (files) => {
           await gmail.updateDraft(account.name, draft, {
             from: args.from,
@@ -1499,7 +1512,10 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
             attachmentNamesToRemove: args.attachmentNamesToRemove,
             keepQuoted: args.quoteOriginal,
           });
-          return gmailDraftById(account.name, draft);
+          return {
+            ...(await gmailDraftById(account.name, draft)),
+            ...(signature && { signature }),
+          };
         });
       }
       if (!args.draftId.startsWith("apple-draft:")) {
@@ -1509,24 +1525,26 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
       }
       return runIcloud((ctx) => {
         const from = args.from ? icloudSender(args.from) : undefined;
+        let appliedSignature: string | undefined;
         const resolveContent = hasBody
           ? (current: Draft) => {
               const signer = from ?? addressesIn(current.from)[0] ?? current.from;
-              const next = signed(
+              const next = applySigned(
                 { body: args.body, htmlBody: args.htmlBody },
                 signer,
                 args.includeSignature
               );
+              appliedSignature = next.signature;
               // Body and HTML stay in step, and the quoted original stays below.
               return editedContent(
                 current,
-                { body: next.body, htmlBody: next.htmlBody || undefined },
+                { body: next.mail.body, htmlBody: next.mail.htmlBody || undefined },
                 args.quoteOriginal
               );
             }
           : undefined;
-        return icloudFiles(args.attachmentsToAdd, async (files) =>
-          icloudDraftResult(
+        return icloudFiles(args.attachmentsToAdd, async (files) => ({
+          ...icloudDraftResult(
             await ctx.drafts.updateDraft(args.draftId, {
               expectedRevision: args.revision,
               from,
@@ -1538,8 +1556,9 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
               attachmentsToAdd: files,
               attachmentNamesToRemove: args.attachmentNamesToRemove,
             })
-          )
-        );
+          ),
+          ...(appliedSignature && { signature: appliedSignature }),
+        }));
       });
     }
   );
@@ -1688,7 +1707,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
 
   tool(
     "mail_send_direct",
-    "Compose and send an email directly without saving a draft first: a new message, a reply (replyTo) or a forward (forward). Saved signatures are added and a copy is kept in Sent. Only call when the owner has already asked to send.",
+    "Compose and send an email directly without saving a draft first: a new message, a reply (replyTo) or a forward (forward). Saved signatures are added (returned as signature when appended) and a copy is kept in Sent. Only call when the owner has already asked to send.",
     {
       ...draftFields(),
     },
@@ -1707,7 +1726,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         await refreshSettings();
         const { gmail } = needGmail();
         const signer = args.from ?? (await gmailDefaultAddress(account.name));
-        const content = signed(
+        const { mail: content, signature } = applySigned(
           { body: args.body, htmlBody: args.htmlBody },
           signer,
           args.includeSignature
@@ -1748,12 +1767,16 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           ...(headers.Cc && { cc: list("Cc") }),
           ...(headers.Bcc && { bcc: list("Bcc") }),
           ...(headers.Subject !== undefined && { subject: headers.Subject }),
+          ...(signature && { signature }),
         };
       }
       return runIcloud(async (ctx) => {
-        const result = await icloudFiles(args.attachments, async (files) =>
-          ctx.drafts.sendDirect(await buildIcloudComposeInput(args, files))
-        );
+        let signature: string | undefined;
+        const result = await icloudFiles(args.attachments, async (files) => {
+          const built = await buildIcloudComposeInput(args, files);
+          signature = built.signature;
+          return ctx.drafts.sendDirect(built.input);
+        });
         if (!result.success) {
           throw new SendFailure(result.error ?? "The message was not sent.", result.uncertain);
         }
@@ -1768,6 +1791,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
           ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
           ...(draft && { subject: draft.subject }),
+          ...(signature && { signature }),
           ...(result.warning && { warning: result.warning }),
         };
       });
@@ -1793,9 +1817,9 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
           )
         )[0] ??
         account.name;
-      const content: { body?: string; htmlBody?: string | null } = hasBody
-        ? signed({ body: args.body, htmlBody: args.htmlBody }, signer, args.includeSignature)
-        : {};
+      const { mail: content, signature } = hasBody
+        ? applySigned({ body: args.body, htmlBody: args.htmlBody }, signer, args.includeSignature)
+        : { mail: {} as { body?: string; htmlBody?: string | null }, signature: undefined };
       await gmailFiles(args.attachmentsToAdd, (files) =>
         gmail.updateDraft(account.name, draft, {
           from: args.from,
@@ -1811,7 +1835,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         })
       );
       const nextRevision = await gmail.draftRevision(account.name, draft);
-      return sendOne(args.draftId, nextRevision);
+      return { ...(await sendOne(args.draftId, nextRevision)), ...(signature && { signature }) };
     }
     if (!args.draftId.startsWith("apple-draft:")) {
       throw new Error(
@@ -1820,17 +1844,19 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     }
     return runIcloud(async (ctx) => {
       const from = args.from ? icloudSender(args.from) : undefined;
+      let appliedSignature: string | undefined;
       const resolveContent = hasBody
         ? (current: Draft) => {
             const signer = from ?? addressesIn(current.from)[0] ?? current.from;
-            const next = signed(
+            const next = applySigned(
               { body: args.body, htmlBody: args.htmlBody },
               signer,
               args.includeSignature
             );
+            appliedSignature = next.signature;
             return editedContent(
               current,
-              { body: next.body, htmlBody: next.htmlBody || undefined },
+              { body: next.mail.body, htmlBody: next.mail.htmlBody || undefined },
               args.quoteOriginal
             );
           }
@@ -1863,6 +1889,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
         ...(draft?.cc.length && { cc: displayAddresses(draft.cc) }),
         ...(draft?.bcc.length && { bcc: displayAddresses(draft.bcc) }),
         ...(draft && { subject: draft.subject }),
+        ...(appliedSignature && { signature: appliedSignature }),
         ...(result.warning && { warning: result.warning }),
       };
     });
@@ -1891,6 +1918,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     cc?: string[];
     bcc?: string[];
     subject?: string;
+    signature?: string;
     warning?: string;
     bounced?: { id: string; reason: string };
   }
