@@ -502,6 +502,79 @@ describe("IMAP-backed drafts", () => {
       draft: expect.objectContaining({ deliveryState: "draft" }),
     });
   });
+
+  it("assigns a fresh Message-ID on every updateDraft and sends/archives with the latest Message-ID", async () => {
+    const fake = fakeImap();
+    const submitted: Buffer[] = [];
+    const smtpSend = vi.fn(async (raw: Buffer) => {
+      submitted.push(raw);
+      return { success: true, messageId: "<smtp-ack@example.com>" };
+    });
+    const manager = new ImapDraftManager(managerOptions(fake.client, { smtpSend }));
+
+    const v1 = await manager.createDraft({
+      to: ["to@example.com"],
+      subject: "Version 1",
+      body: "Body v1",
+    });
+    expect(v1.success).toBe(true);
+    const draftId = v1.draft!.draftId;
+    const v1MessageId = v1.draft!.messageId;
+    expect(v1MessageId).toBeTruthy();
+
+    const v2 = await manager.updateDraft(draftId, {
+      expectedRevision: v1.draft!.revision,
+      body: "Body v2",
+    });
+    expect(v2.success).toBe(true);
+    const v2MessageId = v2.draft!.messageId;
+    expect(v2MessageId).toBeTruthy();
+    expect(v2MessageId).not.toBe(v1MessageId);
+
+    const v3 = await manager.updateDraft(draftId, {
+      expectedRevision: v2.draft!.revision,
+      body: "Body v3",
+    });
+    expect(v3.success).toBe(true);
+    const v3MessageId = v3.draft!.messageId;
+    expect(v3MessageId).toBeTruthy();
+    expect(v3MessageId).not.toBe(v1MessageId);
+    expect(v3MessageId).not.toBe(v2MessageId);
+
+    // Registry, getDraft, and listDrafts all reflect the new Message-ID under the same draftId.
+    const reread = await manager.getDraft(draftId);
+    expect(reread.draft).toMatchObject({ draftId, messageId: v3MessageId, body: "Body v3" });
+    const listed = await manager.listDrafts();
+    expect(listed.drafts).toHaveLength(1);
+    expect(listed.drafts?.[0]).toMatchObject({ draftId, messageId: v3MessageId });
+
+    // Sending uses the updated Message-ID for SMTP delivery, Sent archive, and Drafts cleanup.
+    const sent = await manager.sendDraft(draftId, v3.draft!.revision);
+    expect(sent.success).toBe(true);
+    expect(sent.warning).toBeUndefined();
+    expect(sent.messageId).toBe(`<${v3MessageId}>`);
+    expect(sent.sentMessageId).toBeTruthy();
+    expect(submitted).toHaveLength(1);
+    expect(parseDraftMime(submitted[0])).toMatchObject({
+      messageId: v3MessageId,
+      body: "Body v3",
+    });
+    expect(fake.boxes.get("Drafts")?.size).toBe(0);
+    expect(fake.boxes.get("Sent")?.size).toBe(1);
+    const sentRaw = [...fake.boxes.get("Sent")!.values()][0];
+    expect(parseDraftMime(sentRaw)).toMatchObject({
+      messageId: v3MessageId,
+      body: "Body v3",
+    });
+
+    // Repeated send remains idempotent.
+    const repeated = await manager.sendDraft(draftId, v3.draft!.revision);
+    expect(repeated).toMatchObject({
+      success: true,
+      warning: expect.stringMatching(/already sent/i),
+    });
+    expect(smtpSend).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("drafts shared across devices", () => {
@@ -615,6 +688,33 @@ describe("drafts shared across devices", () => {
     expect(repeated).toMatchObject({ success: true, warning: expect.stringMatching(/in Sent/i) });
     expect(smtpSend).toHaveBeenCalledTimes(1);
     expect(fake.boxes.get("Drafts")?.size).toBe(0);
+  });
+
+  it("refreshes cached Message-ID after another device edits a draft so Sent detection still matches", async () => {
+    const { smtpSend, laptop, desktop } = devices();
+    const created = await laptop.createDraft({ to: ["to@example.com"], subject: "S", body: "v1" });
+    const draftId = created.draft!.draftId;
+    await desktop.getDraft(draftId);
+
+    const edited = await laptop.updateDraft(draftId, {
+      expectedRevision: created.draft!.revision,
+      body: "v2",
+    });
+    expect(edited.draft!.messageId).not.toBe(created.draft!.messageId);
+
+    // Desktop observes the edited draft, refreshing its cached Message-ID.
+    const seen = await desktop.getDraft(draftId);
+    expect(seen.draft?.messageId).toBe(edited.draft!.messageId);
+
+    await laptop.sendDraft(draftId, edited.draft!.revision);
+
+    // Desktop now finds the Sent copy by the refreshed Message-ID instead of reporting missing.
+    expect(await desktop.getDraft(draftId)).toMatchObject({
+      success: false,
+      error: expect.stringMatching(/already sent/i),
+      sentMessageId: expect.any(String),
+    });
+    expect(smtpSend).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -853,10 +953,115 @@ describe("drafts saved by other mail clients", () => {
     expect(sent.warning).toBeUndefined();
     expect(sentPayloads).toHaveLength(1);
     expect(sentPayloads[0]).toContain("Original text + edited");
+    const sentParsed = parseDraftMime(sentPayloads[0]);
+    expect(sentParsed.messageId).toBeTruthy();
+    expect(sentParsed.messageId).not.toBe(created.draft!.messageId);
+    expect(sent.messageId).toBe(`<${sentParsed.messageId}>`);
+    expect(sent.draft?.messageId).toBe(sentParsed.messageId);
     // Only Sent was appended; Drafts was never re-appended.
     expect(appendSpy).toHaveBeenCalledTimes(1);
     expect(appendSpy.mock.calls[0]?.[0]).toBe("Sent");
     expect(fake.boxes.get("Drafts")?.size).toBe(0);
     expect(fake.boxes.get("Sent")?.size).toBe(1);
+    const sentRaw = [...fake.boxes.get("Sent")!.values()][0];
+    expect(parseDraftMime(sentRaw)).toMatchObject({
+      messageId: sentParsed.messageId,
+      body: "Original text + edited",
+    });
+  });
+
+  it("restores the prior Message-ID if updateAndSendDraft fails definitely or resolves not_sent", async () => {
+    const fake = fakeImap();
+    let mode: "reject" | "uncertain" | "ok" = "reject";
+    let lastSubmitted: Buffer | undefined;
+    const manager = new ImapDraftManager(
+      managerOptions(fake.client, {
+        smtpSend: async (raw) => {
+          lastSubmitted = raw;
+          if (mode === "reject") return { success: false, error: "550 rejected" };
+          if (mode === "uncertain")
+            return { success: false, error: "socket closed", uncertain: true };
+          return { success: true, messageId: "<ok@example.com>" };
+        },
+      })
+    );
+    const created = await manager.createDraft({
+      to: ["to@example.com"],
+      subject: "Draft",
+      body: "Original text",
+    });
+    const draftId = created.draft!.draftId;
+    const v1MessageId = created.draft!.messageId;
+
+    // Definite rejection keeps Drafts untouched and preserves v1 Message-ID.
+    const rejected = await manager.updateAndSendDraft(draftId, {
+      expectedRevision: created.draft!.revision,
+      body: "Edited text",
+    });
+    expect(rejected).toMatchObject({ success: false, error: "550 rejected" });
+    expect((await manager.getDraft(draftId)).draft).toMatchObject({
+      messageId: v1MessageId,
+      deliveryState: "draft",
+      body: "Original text",
+    });
+
+    // Uncertain failure locks the draft; resolving not_sent restores v1 Message-ID.
+    mode = "uncertain";
+    const uncertain = await manager.updateAndSendDraft(draftId, {
+      expectedRevision: created.draft!.revision,
+      body: "Edited text 2",
+    });
+    expect(uncertain).toMatchObject({ success: false, uncertain: true });
+    expect(parseDraftMime(lastSubmitted!).messageId).not.toBe(v1MessageId);
+
+    const restored = await manager.resolveUncertainSend(draftId, "not_sent");
+    expect(restored.success).toBe(true);
+    expect(restored.draft).toMatchObject({
+      messageId: v1MessageId,
+      deliveryState: "draft",
+      body: "Original text",
+    });
+
+    // Sending the unmodified draft afterwards still succeeds with v1 Message-ID.
+    mode = "ok";
+    const sent = await manager.sendDraft(draftId, restored.draft!.revision);
+    expect(sent.success).toBe(true);
+    expect(sent.messageId).toBe(`<${v1MessageId}>`);
+  });
+
+  it("matches Sent by the fresh Message-ID when resolving an uncertain updateAndSendDraft as sent", async () => {
+    const fake = fakeImap();
+    let submitted: Buffer | undefined;
+    const manager = new ImapDraftManager(
+      managerOptions(fake.client, {
+        smtpSend: async (raw) => {
+          submitted = raw;
+          return { success: false, error: "socket closed", uncertain: true };
+        },
+      })
+    );
+    const created = await manager.createDraft({
+      to: ["to@example.com"],
+      subject: "Draft",
+      body: "Original text",
+    });
+    const draftId = created.draft!.draftId;
+
+    const uncertain = await manager.updateAndSendDraft(draftId, {
+      expectedRevision: created.draft!.revision,
+      body: "Edited before uncertain send",
+    });
+    expect(uncertain).toMatchObject({ success: false, uncertain: true });
+    expect(submitted).toBeDefined();
+    expect(parseDraftMime(submitted!).messageId).not.toBe(created.draft!.messageId);
+
+    // Suppose the edited message actually landed in Sent under the fresh Message-ID.
+    await fake.client.append("Sent", submitted!, ["\\Seen"]);
+
+    const resolved = await manager.resolveUncertainSend(draftId, "sent");
+    expect(resolved.success).toBe(true);
+    expect(resolved.sentMessageId).toBeTruthy();
+    expect(resolved.warning).toBeUndefined();
+    expect(fake.boxes.get("Drafts")?.size).toBe(0);
   });
 });

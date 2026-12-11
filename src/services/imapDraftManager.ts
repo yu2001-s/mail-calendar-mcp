@@ -394,9 +394,11 @@ export class ImapDraftManager {
     if (!current) return null;
     const revision = draftMimeRevision(current.raw);
     if (current.id !== entry.imapId || revision !== entry.revision) {
+      const messageId = parseDraftMime(current.raw).messageId;
       this.patch(uuid, (latest) => {
         latest.imapId = current.id;
         latest.revision = revision;
+        if (messageId) latest.messageId = messageId;
       });
     }
     return {
@@ -689,6 +691,9 @@ export class ImapDraftManager {
       const preserved: MimeDraftAttachment[] = parsed.attachments.filter(
         (attachment) => !removeNames.has(attachment.filename)
       );
+      // Generate a fresh RFC 5322 Message-ID on every edit: Apple Mail caches
+      // synced draft bodies by Message-ID, so reusing the prior Message-ID
+      // makes iOS render the stale draft body after the updated draft is sent.
       const nextRaw = await composeDraftMime({
         draftUuid: uuid,
         from: identity.sender,
@@ -699,7 +704,6 @@ export class ImapDraftManager {
         body: nextBody ?? parsed.body,
         htmlBody: nextHtml === null ? undefined : (nextHtml ?? parsed.htmlBody),
         attachments: [...preserved, ...(update.attachmentsToAdd ?? [])],
-        messageId: parsed.messageId,
         inReplyTo: parsed.inReplyTo,
         references: parsed.references,
       });
@@ -1152,6 +1156,9 @@ export class ImapDraftManager {
         };
       }
       const config = this.smtpConfigResolver(identity);
+      // Generate a fresh RFC 5322 Message-ID for the edited message so clients
+      // that cached the pre-edit Drafts copy by Message-ID do not render stale
+      // body content when the sent copy appears in Sent.
       const updatedRaw = await composeDraftMime({
         draftUuid: uuid,
         from: identity.sender,
@@ -1162,10 +1169,10 @@ export class ImapDraftManager {
         body: nextBody ?? parsed.body,
         htmlBody: nextHtml === null ? undefined : (nextHtml ?? parsed.htmlBody),
         attachments: [...preserved, ...(update.attachmentsToAdd ?? [])],
-        messageId: parsed.messageId,
         inReplyTo: parsed.inReplyTo,
         references: parsed.references,
       });
+      const nextMessageId = parseDraftMime(updatedRaw).messageId;
 
       registry = this.load();
       if (registry.drafts[uuid]?.imapId !== current.imapId) {
@@ -1175,6 +1182,7 @@ export class ImapDraftManager {
         };
       }
       registry.drafts[uuid].state = "sending";
+      registry.drafts[uuid].messageId = nextMessageId ?? parsed.messageId;
       registry.drafts[uuid].updatedAt = new Date().toISOString();
       this.save(registry);
       const marked = await imapSetKeyword(current.imapId, SENDING_KEYWORD, true, deps)
@@ -1210,6 +1218,7 @@ export class ImapDraftManager {
         this.patch(uuid, (latest) => {
           if (latest.state !== "sending") return;
           latest.state = sent.uncertain ? "needs_review" : "draft";
+          if (!sent.uncertain) latest.messageId = parsed.messageId;
           latest.warning = sent.error;
           if (cleared) latest.remoteMarked = false;
         });
@@ -1232,7 +1241,7 @@ export class ImapDraftManager {
 
       const { sentCopy, warning } = await this.finishSend(
         deliverable,
-        parsed.messageId,
+        nextMessageId,
         current.imapId,
         account
       );
@@ -1246,15 +1255,19 @@ export class ImapDraftManager {
         success: true,
         draft: this.toDraft(
           draftId,
-          { ...entry, account, state: "sent", revision: draftMimeRevision(updatedRaw) },
+          {
+            ...entry,
+            account,
+            messageId: nextMessageId,
+            state: "sent",
+            revision: draftMimeRevision(updatedRaw),
+          },
           updatedRaw,
           current.imapId
         ),
         smtpMessageId: sent.messageId,
         sentMessageId: sentCopy?.id,
-        messageId: parsed.messageId
-          ? `<${parsed.messageId.replace(/^<|>$/g, "")}>`
-          : sent.messageId,
+        messageId: nextMessageId ? `<${nextMessageId.replace(/^<|>$/g, "")}>` : sent.messageId,
         sentAt: sentAt.toISOString(),
         warning,
       };
@@ -1634,8 +1647,10 @@ export class ImapDraftManager {
             };
           }
         }
+        const currentMessageId = current ? parseDraftMime(current.raw).messageId : undefined;
         this.patch(uuid, (latest) => {
           latest.state = "draft";
+          if (currentMessageId) latest.messageId = currentMessageId;
           latest.warning = undefined;
           latest.remoteMarked = false;
         });
