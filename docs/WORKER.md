@@ -1,13 +1,12 @@
 # Cloudflare Worker deployment
 
-The connector runs on Cloudflare. Add it once to your Claude and ChatGPT
-accounts and it follows you to every device: nothing is installed per device
-and no computer has to stay on.
+The owner's agents connect to [Comms](https://github.com/yu2001-s/comms).
+Comms calls this Worker through the `AgentMcp` service binding. Keep Google
+account linking and attachment uploads on this Worker.
 
 ```text
-Claude / ChatGPT (any device) ──HTTPS──▶ Worker: OAuth + MCP ──TLS──▶ iCloud IMAP / SMTP
-                                            │                 └─HTTPS─▶ Gmail / Calendar APIs
-                                            └─ KV: OAuth grants, settings, sealed Google tokens
+Owner's agents → Comms → AgentMcp ─┐
+Standalone clients → OAuth /mcp ───┴→ Mail & Calendar Worker → iCloud / Google
 ```
 
 Gmail and Google Calendar accounts are optional; set them up with
@@ -78,7 +77,9 @@ hostname, set `ICLOUD_MAIL_PUBLIC_URL` so tokens are bound to one origin.
 links in tool results (attachment uploads and downloads, `/accounts`) are built
 on it, and a call through a service binding has no other way to learn it.
 
-## Connect
+## Standalone clients and service bindings
+
+Skip direct client setup when using Comms.
 
 The connector URL is `<Worker URL>/mcp`. Each connection opens an approval page
 that asks for the owner password.
@@ -94,7 +95,7 @@ that asks for the owner password.
   ```sh
   claude mcp add --transport http icloud-mail https://icloud-mail.<your-subdomain>.workers.dev/mcp
   ```
-- **Other Workers** in the same Cloudflare account, such as an MCP hub, bind
+- **Other Workers** in the same Cloudflare account, such as Comms, bind
   the named entrypoint `AgentMcp` (`{"service": "icloud-mail", "entrypoint":
   "AgentMcp"}`) and send MCP to `/mcp` on any hostname. It serves what an
   approved owner connection gets, without OAuth: a named entrypoint is reached
@@ -102,7 +103,7 @@ that asks for the owner password.
   `ICLOUD_MAIL_PUBLIC_URL` it offers no tools that hand out links, since the
   hostname it is called on is not one anybody can open.
 
-After changing tool parameters, deploy the Worker, then open the existing
+For a standalone ChatGPT connection, after changing tool parameters, deploy the Worker, then open the existing
 iCloud Mail plugin in ChatGPT, choose **Manage**, and select **Refresh tools**.
 Start a new conversation if the host still has the old tool definitions.
 See [OpenAI's metadata refresh guide](https://developers.openai.com/plugins/deploy/connect-chatgpt#refresh-metadata).

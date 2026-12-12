@@ -9,11 +9,11 @@ The same connector serves any number of Gmail and Google Calendar accounts.
 One set of `mail_*` tools works the same for iCloud and every Gmail account,
 calendar tools work across every account, and one page links them.
 
-Added once to a Claude or ChatGPT account, it works in every app and device
-signed in to that account, with nothing installed per machine. Clients that
-can run shell commands, such as Claude Code, can also attach local files
-through one-time upload links. Agents can also register webhooks that hear
-about new iCloud mail (`mail_listen_set`).
+For the owner's agents, connect [Comms](https://github.com/yu2001-s/comms) once.
+It calls this Worker through the `AgentMcp` service binding. Use Comms
+`advanced` for channel tools such as `mail_listen_set`. Local attachments
+use one-time upload links. Standalone deployments can connect directly
+using the Worker guide below.
 
 | Guide | |
 | --- | --- |
