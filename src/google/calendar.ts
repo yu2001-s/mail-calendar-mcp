@@ -663,25 +663,42 @@ export class Calendar {
       timeMax,
       calendarIds: args.calendarIds,
     });
-    const minMs = (args.durationMinutes ?? 30) * 60000;
-    // Answer in the offset the question was asked in.
-    const offset = offsetOf(timeMin);
-    const iso = (ms: number) => atOffset(ms, offset);
-    return {
-      timeMin,
-      timeMax,
-      durationMinutes: args.durationMinutes ?? 30,
-      free: freeWindows(busy, from, to, minMs).map((window) => ({
-        start: iso(window.start),
-        end: iso(window.end),
-        minutes: Math.round((window.end - window.start) / 60000),
-      })),
-      busy: mergedIntervals(busy)
-        .filter((interval) => interval.end > from && interval.start < to)
-        .map((interval) => ({ start: iso(interval.start), end: iso(interval.end) })),
-      calendars: checked,
-    };
+    return availability(timeMin, timeMax, args.durationMinutes, busy, checked);
   }
+}
+
+export function availability(
+  timeMin: string,
+  timeMax: string,
+  durationMinutes: number | undefined,
+  busy: Array<{ start: number; end: number }>,
+  checked: Array<{ account: string; calendarId: string; busy: number; error?: string }>
+) {
+  const from = Date.parse(timeMin),
+    to = Date.parse(timeMax);
+  const incomplete = checked.some((item) => item.error !== undefined);
+  const minMs = (durationMinutes ?? 30) * 60000;
+  // Answer in the offset the question was asked in.
+  const offset = offsetOf(timeMin);
+  const iso = (ms: number) => atOffset(ms, offset);
+  return {
+    timeMin,
+    timeMax,
+    durationMinutes: durationMinutes ?? 30,
+    ...(incomplete && {
+      incomplete: true,
+      error: "Availability is incomplete because one or more calendars could not be checked.",
+    }),
+    free: (incomplete ? [] : freeWindows(busy, from, to, minMs)).map((window) => ({
+      start: iso(window.start),
+      end: iso(window.end),
+      minutes: Math.round((window.end - window.start) / 60000),
+    })),
+    busy: mergedIntervals(busy)
+      .filter((interval) => interval.end > from && interval.start < to)
+      .map((interval) => ({ start: iso(interval.start), end: iso(interval.end) })),
+    calendars: checked,
+  };
 }
 
 function toGoogle(value: string | undefined, allDay: boolean): GoogleTime {

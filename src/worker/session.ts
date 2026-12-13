@@ -25,7 +25,7 @@ import { ICloudCalendar } from "../icloud/calendar.js";
 import type { GoogleAccounts } from "../google/accounts.js";
 import { createConnectorServer } from "../mcp/server.js";
 import { MailWatcher, type WatchClient, type WatchStorage } from "../icloud/listeners.js";
-import { googleAccountsFor } from "./accounts.js";
+import { googleAccountsFor, smtpAddressBindings } from "./accounts.js";
 import { grantFromHeader, liveGrantIds } from "./grants.js";
 import { workerUploads } from "./uploads.js";
 import type { Env } from "./index.js";
@@ -152,12 +152,15 @@ export class MailSession {
   }
 
   private connector(): ConnectorContext {
-    this.context ??= loadContext(syncProcessEnv(this.env), {
-      // Seeds the KV settings on first use; afterwards settings are edited from chat.
-      preferences: JSON.parse(this.env.ICLOUD_MAIL_PREFERENCES ?? "{}") as Preferences,
-      settingsStore: kvSettingsStore(this.env.OAUTH_KV),
-      connect: this.imap.connect,
-    });
+    this.context ??= loadContext(
+      { ...syncProcessEnv(this.env), ...smtpAddressBindings(this.env) },
+      {
+        // Seeds the KV settings on first use; afterwards settings are edited from chat.
+        preferences: JSON.parse(this.env.ICLOUD_MAIL_PREFERENCES ?? "{}") as Preferences,
+        settingsStore: kvSettingsStore(this.env.OAUTH_KV),
+        connect: this.imap.connect,
+      }
+    );
     return this.context;
   }
 

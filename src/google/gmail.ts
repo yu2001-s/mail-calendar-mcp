@@ -21,7 +21,7 @@ import { htmlToText } from "../utils/htmlText.js";
 const API = "https://gmail.googleapis.com/gmail/v1/users/me";
 const UPLOAD = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
 const BATCH = "https://gmail.googleapis.com/batch/gmail/v1";
-const SUMMARY_HEADERS = ["From", "To", "Cc", "Bcc", "Subject", "Date"];
+const SUMMARY_HEADERS = ["From", "To", "Cc", "Bcc", "Subject", "Date", "Message-ID"];
 /** Largest attachment returned inline as base64. */
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const SEND_AS_TTL_MS = 10 * 60 * 1000;
@@ -233,6 +233,7 @@ export function messageView(
     date: message.internalDate
       ? new Date(Number(message.internalDate)).toISOString()
       : header(headers, "Date"),
+    messageId: header(headers, "Message-ID"),
     sender: header(headers, "From") ?? "",
     toRecipients: splitAddresses(header(headers, "To") ?? null),
     ccRecipients: splitAddresses(header(headers, "Cc") ?? null),

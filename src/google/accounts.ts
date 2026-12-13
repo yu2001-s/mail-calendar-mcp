@@ -136,6 +136,8 @@ function names(account: StoredGoogleAccount, query: string): boolean {
   );
 }
 
+export class NoGoogleAccounts extends Error {}
+
 export class GoogleAccounts {
   manageUrl: string;
   private readonly fetchImpl: Fetch;
@@ -287,7 +289,9 @@ export class GoogleAccounts {
       accounts = await this.accounts(true);
     }
     if (!accounts.length) {
-      throw new Error(`No Google account is linked. The user can link one at ${this.manageUrl}.`);
+      throw new NoGoogleAccounts(
+        `No Google account is linked. The user can link one at ${this.manageUrl}.`
+      );
     }
     if (account) {
       const found = accounts.find((item) => names(item, account));
@@ -306,7 +310,7 @@ export class GoogleAccounts {
     const granted = accounts.filter((item) => item.scopes.includes(scope));
     const usable = granted.map((a) => a.email);
     if (!usable.length) {
-      throw new Error(
+      throw new NoGoogleAccounts(
         `No linked Google account granted ${SERVICE_NAMES[service]} access. The user can link one at ${this.manageUrl}.`
       );
     }

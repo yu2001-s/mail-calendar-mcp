@@ -6,6 +6,7 @@
  * reminders (VALARM), recurrence overrides (RECURRENCE-ID / EXDATE), and
  * lossless updates that keep unknown Apple/CalDAV properties intact.
  */
+import ICAL from "ical.js";
 import { atOffset, inZone, shiftTime, type EventInput } from "../google/calendar.js";
 
 export interface ICalParamMap {
@@ -264,13 +265,19 @@ function isValidIanaZone(zone: string): boolean {
   }
 }
 
-/** Read a fallback fixed offset (in minutes) for a TZID from a VCALENDAR's VTIMEZONE blocks. */
-function vtimezoneOffsets(vcal: ICalComponent): Map<string, number> {
-  const map = new Map<string, number>();
+type ZoneOffsets = Map<string, number | InstanceType<typeof ICAL.Timezone>>;
+
+// Prefer the runtime's IANA rules. For custom zones use the supplied observances.
+function vtimezoneOffsets(vcal: ICalComponent): ZoneOffsets {
+  const map: ZoneOffsets = new Map();
   for (const child of vcal.children) {
     if (child.type !== "VTIMEZONE") continue;
     const tzid = getProp(child, "TZID")?.value.trim();
-    if (!tzid) continue;
+    if (!tzid || normalizeTimeZone(tzid)) continue;
+    if (child.children.some((c) => getProp(c, "DTSTART"))) {
+      map.set(tzid, new ICAL.Timezone(ICAL.Component.fromString(serializeICal(child))));
+      continue;
+    }
     const sub =
       child.children.find((c) => c.type === "STANDARD") ??
       child.children.find((c) => c.type === "DAYLIGHT");
@@ -284,19 +291,24 @@ function vtimezoneOffsets(vcal: ICalComponent): Map<string, number> {
   return map;
 }
 
+const formatters = new Map<string, Intl.DateTimeFormat>();
 /** Minutes `timeZone` is ahead of UTC at `ms`. */
 function zoneOffsetMinutes(ms: number, timeZone: string): number {
   const date = new Date(ms);
-  const parts = new Intl.DateTimeFormat("en-US", {
-    timeZone,
-    hourCycle: "h23",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  }).formatToParts(date);
+  const formatter =
+    formatters.get(timeZone) ??
+    new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  formatters.set(timeZone, formatter);
+  const parts = formatter.formatToParts(date);
   const part = (type: string) => Number(parts.find((item) => item.type === type)?.value);
   const wall = Date.UTC(
     part("year"),
@@ -307,6 +319,91 @@ function zoneOffsetMinutes(ms: number, timeZone: string): number {
     part("second")
   );
   return Math.round((wall - Math.floor(ms / 1000) * 1000) / 60000);
+}
+
+export function midnight(date: string, zone: string | undefined, offset: number) {
+  const [y, m, d] = date.split("-").map(Number);
+  return zone ? zonedWallToUtcMs(y, m, d, 0, 0, 0, zone) : Date.UTC(y, m - 1, d) - offset * 60000;
+}
+
+function tzOffset(minutes: number) {
+  return atOffset(0, minutes).slice(-6).replace(":", "");
+}
+
+/** Explicit observances in local time immediately before each transition. */
+export function zoneComponent(
+  tzid: string,
+  from: number,
+  to: number,
+  fixedOffset?: number
+): ICalComponent {
+  const zone = normalizeTimeZone(tzid);
+  if (!zone && fixedOffset === undefined) throw new Error(`Unknown time zone "${tzid}".`);
+  const offset = (ms: number) => (zone ? zoneOffsetMinutes(ms, zone) : fixedOffset!);
+  let previous = offset(from);
+  const result: ICalComponent = { type: "VTIMEZONE", properties: [], children: [] };
+  setProp(result, "TZID", tzid);
+  function add(type: string, start: string, next: number) {
+    const child: ICalComponent = { type, properties: [], children: [] };
+    setProp(child, "DTSTART", start);
+    setProp(child, "TZOFFSETFROM", tzOffset(previous));
+    setProp(child, "TZOFFSETTO", tzOffset(next));
+    result.children.push(child);
+    previous = next;
+  }
+  add("STANDARD", "19700101T000000", previous);
+  if (!zone) return result;
+  for (let cursor = from; cursor < to;) {
+    const end = Math.min(to, cursor + 7 * 86400000);
+    const next = offset(end);
+    if (next !== previous) {
+      let lo = Math.floor(cursor / 1000),
+        hi = Math.ceil(end / 1000);
+      while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (offset(mid * 1000) === previous) lo = mid;
+        else hi = mid;
+      }
+      add(
+        next > previous ? "DAYLIGHT" : "STANDARD",
+        formatICalUtc(hi * 1000 + previous * 60000).slice(0, -1),
+        next
+      );
+    }
+    cursor = end;
+  }
+  return result;
+}
+
+function serializeEventCalendar(vcal: ICalComponent) {
+  const existing = new Set(
+    vcal.children.filter((c) => c.type === "VTIMEZONE").map((c) => getProp(c, "TZID")?.value)
+  );
+  for (const event of vcal.children.filter((c) => c.type === "VEVENT")) {
+    for (const prop of event.properties) {
+      const id = param(prop, "TZID");
+      if (!id || existing.has(id) || !normalizeTimeZone(id)) continue;
+      const year = Number(prop.value.slice(0, 4));
+      if (!year) continue;
+      // Bound transition generation for open-ended rules and far-future UNTIL sentinels.
+      const rule = getProp(event, "RRULE")?.value;
+      const until = rule && /(?:^|;)UNTIL=(\d{4})/.exec(rule)?.[1];
+      const lastYear = Math.max(
+        year,
+        Number(getProp(event, "DTEND")?.value.slice(0, 4) ?? year),
+        Number(until ?? (rule ? year + 5 : year))
+      );
+      vcal.children.push(
+        zoneComponent(
+          id,
+          Date.UTC(year - 1, 0, 1),
+          Date.UTC(Math.min(lastYear, year + 10) + 1, 0, 1)
+        )
+      );
+      existing.add(id);
+    }
+  }
+  return serializeICal(vcal);
 }
 
 /** Convert a wall-clock time in an IANA zone to UTC epoch milliseconds. */
@@ -356,7 +453,7 @@ export function parseICalTime(
   options: {
     displayZone?: string;
     calendarZone?: string;
-    vtzOffsets?: Map<string, number>;
+    vtzOffsets?: ZoneOffsets;
   } = {}
 ): ParsedICalTime | undefined {
   const value = prop.value.trim();
@@ -393,7 +490,13 @@ export function parseICalTime(
   }
 
   if (rawTzid && options.vtzOffsets?.has(rawTzid)) {
-    const offset = options.vtzOffsets.get(rawTzid)!;
+    const custom = options.vtzOffsets.get(rawTzid)!;
+    const offset =
+      typeof custom === "number"
+        ? custom
+        : custom.utcOffset(
+            ICAL.Time.fromJSDate(new Date(Date.UTC(+y, +mo - 1, +d, +h, +mi, +s)), true)
+          ) / 60;
     const ms = Date.UTC(+y, +mo - 1, +d, +h, +mi, +s) - offset * 60000;
     const iso = targetZone
       ? (inZone(new Date(ms).toISOString(), targetZone) ?? atOffset(ms, offset))
@@ -402,10 +505,10 @@ export function parseICalTime(
   }
 
   // Floating time (no Z and no recognized TZID): interpret in calendar/display zone or UTC.
-  const floatZone = targetZone ?? "UTC";
+  const floatZone = normalizeTimeZone(options.calendarZone) ?? targetZone ?? "UTC";
   const ms = zonedWallToUtcMs(+y, +mo, +d, +h, +mi, +s, floatZone);
   const utcIso = new Date(ms).toISOString().replace(/\.000Z$/, "Z");
-  const iso = inZone(utcIso, floatZone) ?? utcIso;
+  const iso = inZone(utcIso, targetZone ?? floatZone) ?? utcIso;
   return { allDay: false, iso, ms, timeZone: floatZone };
 }
 
@@ -508,6 +611,58 @@ export interface ICloudEventView {
   eventType?: string;
 }
 
+function eventEnd(
+  vevent: ICalComponent,
+  dtStartProp: ICalProperty,
+  start: ParsedICalTime,
+  vtzOffsets: ZoneOffsets,
+  options: { calendarZone?: string; displayZone?: string }
+) {
+  const dtEndProp = getProp(vevent, "DTEND");
+  let end = dtEndProp
+    ? parseICalTime(dtEndProp, {
+        displayZone: options.displayZone,
+        calendarZone: options.calendarZone,
+        vtzOffsets,
+      })
+    : undefined;
+  if (!end) {
+    const durProp = getProp(vevent, "DURATION");
+    const durMs = durProp ? parseDurationMs(durProp.value) : undefined;
+    if (start.allDay) {
+      const days = durMs !== undefined ? Math.max(1, Math.round(durMs / 86_400_000)) : 1;
+      const iso = shiftTime(start.iso, { days });
+      end = { allDay: true, iso, ms: Date.parse(`${iso}T00:00:00Z`) };
+    } else if (durMs !== undefined) {
+      // Nominal weeks/days advance the local date before adding elapsed hours.
+      const nominal = /^([+-]?)P(\d+)([DW])/.exec(durProp!.value);
+      let endMs = start.ms + durMs;
+      if (nominal) {
+        const days =
+          Number(nominal[2]) * (nominal[3] === "W" ? 7 : 1) * (nominal[1] === "-" ? -1 : 1);
+        const date = dtStartProp.value.slice(0, 8).replace(ICAL_DATE, "$1-$2-$3");
+        const value = shiftTime(date, { days }).replace(/-/g, "") + dtStartProp.value.slice(8);
+        const advanced = parseICalTime(
+          { ...dtStartProp, value },
+          { calendarZone: options.calendarZone, vtzOffsets }
+        )!;
+        endMs = advanced.ms + durMs - days * 86400000;
+      }
+      const utcIso = new Date(endMs).toISOString().replace(/\.000Z$/, "Z");
+      const zone =
+        normalizeTimeZone(options.displayZone) ??
+        start.timeZone ??
+        normalizeTimeZone(options.calendarZone);
+      const iso = zone ? (inZone(utcIso, zone) ?? utcIso) : utcIso;
+      end = { allDay: false, iso, ms: endMs, timeZone: start.timeZone };
+    } else {
+      end = { ...start };
+    }
+  }
+
+  return end;
+}
+
 /** Convert a parsed VEVENT inside a VCALENDAR into the connector's compact event view. */
 export function veventToView(
   account: string,
@@ -517,6 +672,7 @@ export function veventToView(
   options: {
     displayZone?: string;
     calendarZone?: string;
+    occurrenceId?: string;
     selfAddresses?: Set<string>;
     privateNote?: string;
   } = {}
@@ -534,42 +690,14 @@ export function veventToView(
     : undefined;
   if (!start) return undefined;
 
-  const dtEndProp = getProp(vevent, "DTEND");
-  let end = dtEndProp
-    ? parseICalTime(dtEndProp, {
-        displayZone: options.displayZone,
-        calendarZone: options.calendarZone,
-        vtzOffsets,
-      })
-    : undefined;
-  if (!end) {
-    const durProp = getProp(vevent, "DURATION");
-    const durMs = durProp ? parseDurationMs(durProp.value) : undefined;
-    if (start.allDay) {
-      const days = durMs !== undefined ? Math.max(1, Math.round(durMs / 86_400_000)) : 1;
-      const iso = shiftTime(start.iso, { days });
-      end = { allDay: true, iso, ms: Date.parse(`${iso}T00:00:00Z`) };
-    } else if (durMs !== undefined) {
-      const endMs = start.ms + durMs;
-      const utcIso = new Date(endMs).toISOString().replace(/\.000Z$/, "Z");
-      const zone =
-        normalizeTimeZone(options.displayZone) ??
-        start.timeZone ??
-        normalizeTimeZone(options.calendarZone);
-      const iso = zone ? (inZone(utcIso, zone) ?? utcIso) : utcIso;
-      end = { allDay: false, iso, ms: endMs, timeZone: start.timeZone };
-    } else {
-      end = { ...start };
-    }
-  }
-
+  const end = eventEnd(vevent, dtStartProp!, start, vtzOffsets, options);
   const recurrenceIdProp = getProp(vevent, "RECURRENCE-ID");
   const encodedUid = encodeEventSegment(rawUid);
   let id = encodedUid;
   let recurringEventId: string | undefined;
   if (recurrenceIdProp) {
     const ridRaw = recurrenceIdProp.value.trim();
-    id = `${encodedUid}_${ridRaw}`;
+    id = options.occurrenceId ?? `${encodedUid}_${ridRaw}`;
     recurringEventId = encodedUid;
   }
 
@@ -815,22 +943,79 @@ export function buildNewEventICal(
     ],
     children: [{ type: "VEVENT", properties: props, children }],
   };
-  return serializeICal(vcal);
+  return serializeEventCalendar(vcal);
 }
 
-/** Find the target VEVENT in a parsed VCALENDAR (master event, or occurrence by RECURRENCE-ID). */
+function inMasterBasis(ms: number, basis: ICalProperty, zones: ZoneOffsets, calendarZone?: string) {
+  if (ICAL_DATE.test(basis.value))
+    return { value: formatICalUtc(ms).slice(0, 8), params: { VALUE: ["DATE"] } as ICalParamMap };
+  if (basis.value.endsWith("Z")) return { value: formatICalUtc(ms), params: {} as ICalParamMap };
+  const tzid = param(basis, "TZID");
+  const zone = normalizeTimeZone(tzid ?? calendarZone);
+  const custom = tzid ? zones.get(tzid) : undefined;
+  let offset = 0;
+  if (zone) offset = zoneOffsetMinutes(ms, zone);
+  else if (typeof custom === "number") offset = custom;
+  else if (custom)
+    offset = ICAL.Time.fromJSDate(new Date(ms), true).convertToZone(custom).utcOffset() / 60;
+  else if (tzid) throw new Error(`Cannot resolve TZID ${tzid}.`);
+  return {
+    value: formatICalUtc(ms + offset * 60000).slice(0, -1),
+    params: (tzid ? { TZID: [tzid] } : {}) as ICalParamMap,
+  };
+}
+
+function occurrenceTime(
+  value: string,
+  basis: ICalProperty,
+  vtzOffsets: ZoneOffsets,
+  calendarZone?: string
+) {
+  const time = parseICalTime(
+    { name: "RECURRENCE-ID", value, params: value.endsWith("Z") ? {} : basis.params },
+    { calendarZone, vtzOffsets }
+  );
+  if (!time || time.allDay !== ICAL_DATE.test(basis.value))
+    throw new Error("Occurrence ID does not match DTSTART.");
+  return time;
+}
+
+/** Resolve an occurrence by instant, materializing a detached copy for reads and writes. */
 export function findTargetVEvent(
   vcal: ICalComponent,
-  recurrenceId?: string
+  recurrenceId?: string,
+  calendarZone?: string
 ): { vevent: ICalComponent; isOverride: boolean } | undefined {
-  const vevents = vcal.children.filter((c) => c.type === "VEVENT");
-  if (!vevents.length) return undefined;
-  if (recurrenceId) {
-    const exact = vevents.find((v) => getProp(v, "RECURRENCE-ID")?.value.trim() === recurrenceId);
-    if (exact) return { vevent: exact, isOverride: true };
+  const events = vcal.children.filter((c) => c.type === "VEVENT");
+  const master = events.find((c) => !getProp(c, "RECURRENCE-ID"));
+  if (!recurrenceId) return master ? { vevent: master, isOverride: false } : undefined;
+  const basis = master
+    ? getProp(master, "DTSTART")
+    : events[0] && getProp(events[0], "RECURRENCE-ID");
+  if (!basis) return undefined;
+  const vtzOffsets = vtimezoneOffsets(vcal);
+  const requested = occurrenceTime(recurrenceId, basis, vtzOffsets, calendarZone);
+  const exact = events.find((c) => {
+    const rid = getProp(c, "RECURRENCE-ID");
+    const t = rid && parseICalTime(rid, { calendarZone, vtzOffsets });
+    return t && t.allDay === requested.allDay && t.ms === requested.ms;
+  });
+  if (exact) return { vevent: exact, isOverride: true };
+  if (!master || !(getProp(master, "RRULE") || getProp(master, "RDATE")))
+    throw new Error("No recurring master for this occurrence.");
+  const override = structuredClone(master);
+  for (const name of ["RRULE", "RDATE", "EXDATE"]) removeProps(override, name);
+  const rid = inMasterBasis(requested.ms, basis, vtzOffsets, calendarZone);
+  setProp(override, "RECURRENCE-ID", rid.value, rid.params);
+  setProp(override, "DTSTART", rid.value, rid.params);
+  if (getProp(master, "DTEND")) {
+    const start = parseICalTime(basis, { calendarZone, vtzOffsets })!;
+    const end = eventEnd(master, basis, start, vtzOffsets, { calendarZone });
+    const next = inMasterBasis(requested.ms + end.ms - start.ms, basis, vtzOffsets, calendarZone);
+    setProp(override, "DTEND", next.value, next.params);
   }
-  const master = vevents.find((v) => !getProp(v, "RECURRENCE-ID")) ?? vevents[0];
-  return { vevent: master, isOverride: false };
+  vcal.children.push(override);
+  return { vevent: override, isOverride: true };
 }
 
 /**
@@ -855,64 +1040,17 @@ export function updateEventICal(
   const vcal = roots.find((c) => c.type === "VCALENDAR");
   if (!vcal) throw new Error("Calendar event data is not a valid VCALENDAR.");
 
-  const found = findTargetVEvent(vcal, options.recurrenceId);
+  const found = findTargetVEvent(vcal, options.recurrenceId, options.calendarZone);
   if (!found) throw new Error("Calendar event data contains no VEVENT.");
 
-  let target = found.vevent;
-  if (options.recurrenceId && !found.isOverride) {
-    // Create an occurrence override VEVENT cloned from master without RRULE/EXDATE/RDATE.
-    const masterStartProp = getProp(target, "DTSTART");
-    const masterEndProp = getProp(target, "DTEND");
-    const vtzOffsets = vtimezoneOffsets(vcal);
-    const masterStart = masterStartProp
-      ? parseICalTime(masterStartProp, { calendarZone: options.calendarZone, vtzOffsets })
-      : undefined;
-    const masterEnd = masterEndProp
-      ? parseICalTime(masterEndProp, { calendarZone: options.calendarZone, vtzOffsets })
-      : undefined;
-    const ridProp: ICalProperty = ICAL_DATE.test(options.recurrenceId)
-      ? { name: "RECURRENCE-ID", params: { VALUE: ["DATE"] }, value: options.recurrenceId }
-      : { name: "RECURRENCE-ID", params: {}, value: options.recurrenceId };
-    const ridTime = parseICalTime(ridProp, { calendarZone: options.calendarZone, vtzOffsets });
-    const cloneProps = target.properties
-      .filter((p) => !["RRULE", "RDATE", "EXDATE"].includes(p.name))
-      .map((p) => ({ ...p, params: { ...p.params } }));
-    const override: ICalComponent = {
-      type: "VEVENT",
-      properties: cloneProps,
-      children: target.children.map((c) => ({
-        ...c,
-        properties: c.properties.map((p) => ({ ...p, params: { ...p.params } })),
-        children: [...c.children],
-      })),
-    };
-    setProp(override, "RECURRENCE-ID", ridProp.value, ridProp.params);
-    if (ridTime) {
-      setProp(override, "DTSTART", ridProp.value, ridProp.params);
-      if (masterStart && masterEnd) {
-        const dur = masterEnd.ms - masterStart.ms;
-        if (ridTime.allDay) {
-          const days = Math.max(1, Math.round(dur / 86_400_000));
-          const endDate = shiftTime(ridTime.iso, { days }).replace(/-/g, "");
-          setProp(override, "DTEND", endDate, { VALUE: ["DATE"] });
-        } else {
-          setProp(override, "DTEND", formatICalUtc(ridTime.ms + Math.max(0, dur)));
-        }
-      }
-    }
-    vcal.children.push(override);
-    target = override;
-  }
-
+  const target = found.vevent;
   const vtzOffsets = vtimezoneOffsets(vcal);
   const currentStartProp = getProp(target, "DTSTART");
-  const currentEndProp = getProp(target, "DTEND");
-  const currentStart = currentStartProp
-    ? parseICalTime(currentStartProp, { calendarZone: options.calendarZone, vtzOffsets })
-    : undefined;
-  const currentEnd = currentEndProp
-    ? parseICalTime(currentEndProp, { calendarZone: options.calendarZone, vtzOffsets })
-    : undefined;
+  const currentStart =
+    currentStartProp &&
+    parseICalTime(currentStartProp, { calendarZone: options.calendarZone, vtzOffsets });
+  const currentEnd =
+    currentStart && eventEnd(target, currentStartProp!, currentStart, vtzOffsets, options);
 
   if (input.summary !== undefined) {
     setProp(target, "SUMMARY", escapeICalText(input.summary));
@@ -945,11 +1083,15 @@ export function updateEventICal(
     if (DATE_ONLY.test(end) !== allDay) {
       throw new Error("Give start and end in the same form: both YYYY-MM-DD, or both date-times.");
     }
-    const startProp = buildTimeProp("DTSTART", input.start, input.timeZone);
-    const endProp = buildTimeProp("DTEND", end, input.timeZone);
+    const zone = input.timeZone ?? normalizeTimeZone(param(currentStartProp, "TZID"));
+    const startProp = buildTimeProp("DTSTART", input.start, zone);
+
     setProp(target, "DTSTART", startProp.value, startProp.params);
-    setProp(target, "DTEND", endProp.value, endProp.params);
-    removeProps(target, "DURATION");
+    if (input.end || currentStart?.allDay !== allDay || !getProp(target, "DURATION")) {
+      const endProp = buildTimeProp("DTEND", end, zone);
+      setProp(target, "DTEND", endProp.value, endProp.params);
+      removeProps(target, "DURATION");
+    }
   } else if (input.end) {
     if (currentStart && DATE_ONLY.test(input.end) !== currentStart.allDay) {
       throw new Error(
@@ -1054,31 +1196,31 @@ export function updateEventICal(
   const seq = Number(getProp(target, "SEQUENCE")?.value ?? "0");
   setProp(target, "SEQUENCE", String(Number.isFinite(seq) ? seq + 1 : 1));
 
-  return serializeICal(vcal);
+  return serializeEventCalendar(vcal);
 }
 
 /** Add an EXDATE (and remove any override VEVENT) to delete a single recurring occurrence. */
 export function excludeOccurrenceICal(
   existingIcs: string,
   recurrenceId: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  calendarZone?: string
 ): string {
   const roots = parseICal(existingIcs);
   const vcal = roots.find((c) => c.type === "VCALENDAR");
   if (!vcal) throw new Error("Calendar event data is not a valid VCALENDAR.");
-  vcal.children = vcal.children.filter(
-    (c) => !(c.type === "VEVENT" && getProp(c, "RECURRENCE-ID")?.value.trim() === recurrenceId)
-  );
   const master = vcal.children.find((c) => c.type === "VEVENT" && !getProp(c, "RECURRENCE-ID"));
   if (!master) throw new Error("Cannot exclude an occurrence without a master recurring event.");
-  const exProp: ICalProperty = ICAL_DATE.test(recurrenceId)
-    ? { name: "EXDATE", params: { VALUE: ["DATE"] }, value: recurrenceId }
-    : { name: "EXDATE", params: {}, value: recurrenceId };
-  master.properties.push(exProp);
+  const found = findTargetVEvent(vcal, recurrenceId, calendarZone)!;
+  vcal.children = vcal.children.filter((c) => c !== found.vevent);
+  const basis = getProp(master, "DTSTART")!;
+  const zones = vtimezoneOffsets(vcal);
+  const time = occurrenceTime(recurrenceId, basis, zones, calendarZone);
+  master.properties.push({ name: "EXDATE", ...inMasterBasis(time.ms, basis, zones, calendarZone) });
   const stamp = formatICalUtc(nowMs);
   setProp(master, "DTSTAMP", stamp);
   setProp(master, "LAST-MODIFIED", stamp);
-  return serializeICal(vcal);
+  return serializeEventCalendar(vcal);
 }
 
 /** Update the owner's ATTENDEE PARTSTAT on a VEVENT. */
@@ -1086,12 +1228,12 @@ export function respondEventICal(
   existingIcs: string,
   selfAddresses: Set<string>,
   response: "accepted" | "declined" | "tentative",
-  options: { recurrenceId?: string; comment?: string; nowMs?: number } = {}
+  options: { recurrenceId?: string; calendarZone?: string; comment?: string; nowMs?: number } = {}
 ): string {
   const roots = parseICal(existingIcs);
   const vcal = roots.find((c) => c.type === "VCALENDAR");
   if (!vcal) throw new Error("Calendar event data is not a valid VCALENDAR.");
-  const found = findTargetVEvent(vcal, options.recurrenceId);
+  const found = findTargetVEvent(vcal, options.recurrenceId, options.calendarZone);
   if (!found) throw new Error("Calendar event data contains no VEVENT.");
   const target = found.vevent;
 
@@ -1115,5 +1257,5 @@ export function respondEventICal(
   const stamp = formatICalUtc(options.nowMs ?? Date.now());
   setProp(target, "DTSTAMP", stamp);
   setProp(target, "LAST-MODIFIED", stamp);
-  return serializeICal(vcal);
+  return serializeEventCalendar(vcal);
 }

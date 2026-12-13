@@ -8,6 +8,8 @@
  * senders), and edited on request. Addresses the user removes are remembered
  * so discovery does not add them back.
  */
+export const SETTINGS_TTL_MS = 60_000;
+
 export interface Settings {
   version: 1;
   primaryAddress: string;
