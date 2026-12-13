@@ -6,7 +6,12 @@
  * private notes (kept server-side in KV so they are never transmitted in iTIP
  * invitations) are stored in Workers KV; the calendar list is cached in memory.
  */
-import type { CalendarEntry, EventInput, SendUpdates } from "../google/calendar.js";
+import {
+  offsetOf,
+  type CalendarEntry,
+  type EventInput,
+  type SendUpdates,
+} from "../google/calendar.js";
 import {
   buildNewEventICal,
   decodeEventSegment,
@@ -366,14 +371,20 @@ export class ICloudCalendar {
     const selfAddresses = this.#selfAddresses(home);
     const startUtc = formatICalUtc(startMs);
     const endUtc = formatICalUtc(endMs);
-    const body = calendarRangeReport(startUtc, endUtc);
+    const requestedOffset = args.timeMin ? offsetOf(args.timeMin) : undefined;
 
     const events: ICloudEventView[] = [];
     const errors: Array<{ account: string; calendarId?: string; error: string }> = [];
     await Promise.all(
       calendars.map(async (cal) => {
         try {
-          const answer = await this.#dav("REPORT", cal.url, "1", body);
+          const vtz = buildQueryVTimezone(args.timeZone ?? cal.timeZone, requestedOffset, startMs);
+          const answer = await this.#dav(
+            "REPORT",
+            cal.url,
+            "1",
+            calendarRangeReport(startUtc, endUtc, vtz)
+          );
           for (const r of davResponses(answer.text)) {
             const ok = okPropstats(r.body);
             const ics = tag(ok, "calendar-data");
@@ -415,6 +426,21 @@ export class ICloudCalendar {
   }
 
   async #fetchByUid(cal: ICloudCalendarEntry, uid: string): Promise<FetchedResource | undefined> {
+    // Fast path: iCloud usually stores events at <calendarUrl><uid>.ics.
+    const directUrl = new URL(`${encodeURIComponent(uid)}.ics`, cal.url).href;
+    const direct = await this.#request("GET", directUrl, { allow: [404] });
+    if (direct.response.status !== 404) {
+      const ics = await direct.response.text();
+      if (ics.includes("BEGIN:VCALENDAR")) {
+        return {
+          href: new URL(direct.url).pathname,
+          url: direct.url,
+          etag: direct.response.headers.get("etag") ?? undefined,
+          ics,
+        };
+      }
+    }
+    // Fallback for events whose resource filename differs from their UID.
     const answer = await this.#dav("REPORT", cal.url, "1", calendarUidReport(uid));
     for (const r of davResponses(answer.text)) {
       const ok = okPropstats(r.body);
@@ -668,7 +694,9 @@ export class ICloudCalendar {
 
     const home = await this.#homeInfo();
     const selfAddresses = this.#selfAddresses(home);
-    const body = calendarRangeReport(formatICalUtc(startMs), formatICalUtc(endMs));
+    const startUtc = formatICalUtc(startMs);
+    const endUtc = formatICalUtc(endMs);
+    const requestedOffset = offsetOf(args.timeMin);
     const busy: Array<{ start: number; end: number }> = [];
     const checked: Array<{ account: string; calendarId: string; busy: number; error?: string }> =
       [];
@@ -676,7 +704,13 @@ export class ICloudCalendar {
     await Promise.all(
       targets.map(async (cal) => {
         try {
-          const answer = await this.#dav("REPORT", cal.url, "1", body);
+          const vtz = buildQueryVTimezone(cal.timeZone, requestedOffset, startMs);
+          const answer = await this.#dav(
+            "REPORT",
+            cal.url,
+            "1",
+            calendarRangeReport(startUtc, endUtc, vtz)
+          );
           const intervals: Array<{ start: number; end: number }> = [];
           for (const r of davResponses(answer.text)) {
             const ok = okPropstats(r.body);
@@ -832,12 +866,77 @@ function propfind(props: string): string {
   return `<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/"><d:prop>${props}</d:prop></d:propfind>`;
 }
 
-function calendarRangeReport(startUtc: string, endUtc: string): string {
-  return `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data><c:expand start="${startUtc}" end="${endUtc}"/></c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${startUtc}" end="${endUtc}"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
+function formatTzOffset(minutes: number): string {
+  const sign = minutes < 0 ? "-" : "+";
+  const abs = Math.abs(minutes);
+  const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const mm = String(abs % 60).padStart(2, "0");
+  return `${sign}${hh}${mm}`;
+}
+
+function zoneOffsetAt(timeZone: string, ms: number): number | undefined {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    }).formatToParts(new Date(ms));
+    const part = (type: string) => Number(parts.find((item) => item.type === type)?.value);
+    const wall = Date.UTC(
+      part("year"),
+      part("month") - 1,
+      part("day"),
+      part("hour"),
+      part("minute"),
+      part("second")
+    );
+    return Math.round((wall - Math.floor(ms / 1000) * 1000) / 60000);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Minimal VTIMEZONE for CalDAV <c:timezone> so server-side <c:expand> evaluates
+ * floating-time events in the user's zone instead of defaulting to UTC.
+ */
+function buildQueryVTimezone(
+  timeZone: string | undefined,
+  fallbackOffsetMinutes: number | undefined,
+  atMs: number
+): string | undefined {
+  const offset = (timeZone ? zoneOffsetAt(timeZone, atMs) : undefined) ?? fallbackOffsetMinutes;
+  if (offset === undefined || (offset === 0 && !timeZone)) return undefined;
+  const off = formatTzOffset(offset);
+  const tzid = timeZone || `UTC${off}`;
+  return [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//mail-calendar-mcp//iCloud CalDAV//EN",
+    "BEGIN:VTIMEZONE",
+    `TZID:${tzid}`,
+    "BEGIN:STANDARD",
+    "DTSTART:19700101T000000",
+    `TZOFFSETFROM:${off}`,
+    `TZOFFSETTO:${off}`,
+    "END:STANDARD",
+    "END:VTIMEZONE",
+    "END:VCALENDAR",
+  ].join("\r\n");
+}
+
+function calendarRangeReport(startUtc: string, endUtc: string, vtimezone?: string): string {
+  const tz = vtimezone ? `<c:timezone>${escapeXml(vtimezone)}</c:timezone>` : "";
+  return `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data><c:expand start="${startUtc}" end="${endUtc}"/></c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${startUtc}" end="${endUtc}"/></c:comp-filter></c:comp-filter></c:filter>${tz}</c:calendar-query>`;
 }
 
 function calendarUidReport(uid: string): string {
-  return `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:prop-filter name="UID"><c:text-match collation="i;octet">${escapeXml(uid)}</c:text-match></c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
+  return `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:prop-filter name="UID"><c:text-match>${escapeXml(uid)}</c:text-match></c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
 }
 
 /** Extract <response> blocks with their top-level <href>. */
