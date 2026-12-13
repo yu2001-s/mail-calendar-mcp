@@ -353,7 +353,7 @@ test("worker requires OAuth, gates approval on the owner password, and serves th
     assert.deepEqual(unchanged, reread, "rejected calls must not change settings");
 
     // Google tools explain how to link an account before one is linked.
-    const unlinked = await tool(10, "calendar_list_events", { account: null });
+    const unlinked = await tool(10, "calendar_list_events", { account: "user@gmail.com" });
     assert.ok(unlinked.isError, JSON.stringify(unlinked));
     assert.match(
       unlinked.content[0].text,
@@ -361,6 +361,7 @@ test("worker requires OAuth, gates approval on the owner password, and serves th
     );
     const accounts = JSON.parse((await tool(11, "list_accounts", {})).content[0].text);
     assert.deepEqual(accounts.icloud.account, sender);
+    assert.deepEqual(accounts.icloud.services, ["mail", "calendar"]);
     assert.deepEqual(accounts.google, []);
     assert.equal(accounts.manageGoogleAccounts, `${base}/accounts`);
 

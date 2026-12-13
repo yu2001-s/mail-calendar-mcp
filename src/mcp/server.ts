@@ -11,6 +11,7 @@ import { googleInstructions, registerGoogleTools } from "../google/tools.js";
 import { addressDisplayName } from "../icloud/settings.js";
 import { mailInstructions, registerMailTools } from "../mail/tools.js";
 import { registerContactsTools, type ICloudContacts } from "../icloud/contacts.js";
+import type { ICloudCalendar } from "../icloud/calendar.js";
 import { CONNECTOR_DESCRIPTION, CONNECTOR_NAME, CONNECTOR_TITLE } from "./identity.js";
 import { registerTool, toolResult } from "./tooling.js";
 import { registerUploadTool, UPLOAD_INSTRUCTIONS, type Uploads } from "./uploads.js";
@@ -27,6 +28,10 @@ export interface ConnectorServices {
   google?: GoogleAccounts;
   /** The iCloud account's Contacts, written by contacts_sync. */
   contacts?: ICloudContacts;
+  /** The iCloud account's Calendars over CalDAV. */
+  icloudCalendar?: ICloudCalendar;
+  /** Owner iCloud addresses (used when running calendar tools without the full mail context). */
+  icloudAddresses?: () => string[];
 }
 
 /**
@@ -37,6 +42,7 @@ export interface ConnectorServices {
 export function connectorInstructions(parts: {
   mail?: { primaryAddress?: string };
   google?: { linked: GoogleAccountSummary[]; manageUrl: string };
+  icloudCalendar?: boolean;
   mailListeners?: boolean;
   uploads?: boolean;
 }): string {
@@ -45,7 +51,13 @@ export function connectorInstructions(parts: {
     parts.mailListeners && MAIL_LISTEN_INSTRUCTIONS,
     parts.uploads && UPLOAD_INSTRUCTIONS,
     "list_accounts lists every connected account and the addresses each sends from.",
-    parts.google && googleInstructions(parts.google.linked, parts.google.manageUrl),
+    parts.google
+      ? googleInstructions(
+          parts.google.linked,
+          parts.google.manageUrl,
+          Boolean(parts.icloudCalendar)
+        )
+      : parts.icloudCalendar && 'calendar_* tools serve iCloud Calendar (account="iCloud").',
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -63,7 +75,7 @@ export async function createConnectorServer(
     skipInstructions?: boolean;
   } = {}
 ): Promise<McpServer> {
-  const { icloud, google, contacts } = services;
+  const { icloud, google, contacts, icloudCalendar } = services;
   // A display name saved here for a Gmail address goes on its mail too.
   const gmail =
     google &&
@@ -80,6 +92,7 @@ export async function createConnectorServer(
           linked: await google.summaries().catch(() => []),
           manageUrl: google.manageUrl,
         },
+        icloudCalendar: !!icloudCalendar,
         mailListeners: !!mailListeners,
         uploads: !!uploads,
       });
@@ -94,7 +107,14 @@ export async function createConnectorServer(
     instructions ? { instructions } : undefined
   );
   if (icloud || google) registerMailTools(server, { icloud, google, gmail, uploads });
-  if (google) registerGoogleTools(server, google);
+  if (google || icloudCalendar) {
+    registerGoogleTools(server, {
+      google,
+      icloudCalendar,
+      icloudAddresses:
+        services.icloudAddresses ?? (icloud ? () => icloud.settings.addresses : undefined),
+    });
+  }
   if (mailListeners) registerMailListenTools(server, mailListeners, options.mailListenGrant);
   if (uploads) registerUploadTool(server, uploads);
   if (contacts) registerContactsTools(server, contacts);
@@ -103,7 +123,7 @@ export async function createConnectorServer(
     "list_accounts",
     {
       description:
-        "List every account this connector serves: the iCloud mail account with its sending addresses, and each linked Google account with the services it granted (gmail, calendar) and its Gmail send-as addresses.",
+        "List every account this connector serves: the iCloud account (mail and calendar) with its sending addresses, and each linked Google account with the services it granted (gmail, calendar) and its Gmail send-as addresses.",
       inputSchema: {},
       annotations: {
         readOnlyHint: true,
@@ -122,6 +142,7 @@ export async function createConnectorServer(
                 account: icloud.account,
                 primaryAddress: icloud.settings.primaryAddress,
                 addresses: icloud.settings.addresses,
+                services: ["mail", ...(icloudCalendar ? ["calendar"] : [])],
               }
             : null,
           google: await Promise.all(

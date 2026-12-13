@@ -16,12 +16,14 @@ describe("connectorInstructions", () => {
         linked,
         manageUrl: "https://mail-calendar-mcp.someone-1234ab-account.workers.dev/accounts",
       },
+      icloudCalendar: true,
       mailListeners: true,
       uploads: true,
     });
     expect(instructions.length).toBeLessThanOrEqual(2048);
     expect(instructions).toContain("mail_search");
     expect(instructions).toContain("calendar_list_events");
+    expect(instructions).toContain("iCloud Calendar");
     expect(instructions.endsWith(`${linked.at(-1)!.email}): gmail, calendar.`)).toBe(true);
   });
 

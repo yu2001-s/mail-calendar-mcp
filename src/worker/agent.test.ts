@@ -274,4 +274,102 @@ describe("edge Worker fast path for pure Google calls", () => {
     const rotated = edgeGoogleAccounts(rotatedEnv, undefined);
     expect(rotated).not.toBe(first);
   });
+
+  it("merges iCloud CalDAV and Google calendars directly at the edge when iCloud creds are set", async () => {
+    const secret = "0123456789abcdef0123456789abcdef";
+    const key = await importSecretKey(secret);
+    const sealed = await seal(key, "refresh-tok", "work@gmail.com");
+    const kvData = new Map<string, string>([
+      [
+        "google-accounts:v1",
+        JSON.stringify({
+          version: 1,
+          accounts: [
+            {
+              email: "work@gmail.com",
+              nickname: "work",
+              sub: "1",
+              scopes: [GMAIL_SCOPE, CALENDAR_SCOPE],
+              addedAt: "2026-10-01T00:00:00Z",
+              refreshToken: sealed,
+            },
+          ],
+        }),
+      ],
+      [
+        "caldav:home:v1:me@icloud.com",
+        JSON.stringify({
+          homeUrl: "https://p42-caldav.icloud.com/123/calendars/",
+          userAddresses: ["me@icloud.com"],
+        }),
+      ],
+    ]);
+    const OAUTH_KV = {
+      async get(k: string) {
+        return kvData.get(k) ?? null;
+      },
+      async put(k: string, v: string) {
+        kvData.set(k, v);
+      },
+      async delete(k: string) {
+        kvData.delete(k);
+      },
+    };
+    vi.stubGlobal("CONNECTOR_VERSION", "0.0.0");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url.includes("oauth2.googleapis.com/token")) {
+          return Response.json({ access_token: "at-1", expires_in: 3600 });
+        }
+        if (url.includes("/calendar/v3/users/me/calendarList")) {
+          return Response.json({
+            items: [{ id: "work@gmail.com", primary: true, selected: true, summary: "Work" }],
+          });
+        }
+        if (url === "https://p42-caldav.icloud.com/123/calendars/") {
+          return new Response(
+            `<multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+              <response>
+                <href>/123/calendars/home/</href>
+                <propstat>
+                  <prop>
+                    <resourcetype><collection/><C:calendar/></resourcetype>
+                    <displayname>Personal</displayname>
+                    <C:supported-calendar-component-set><C:comp name="VEVENT"/></C:supported-calendar-component-set>
+                  </prop>
+                  <status>HTTP/1.1 200 OK</status>
+                </propstat>
+              </response>
+            </multistatus>`,
+            { status: 207 }
+          );
+        }
+        throw new Error(`Unexpected edge fetch: ${url}`);
+      })
+    );
+    const { agent, received } = entrypoint({
+      OAUTH_KV: OAUTH_KV as never,
+      GOOGLE_CLIENT_ID: "cid",
+      GOOGLE_CLIENT_SECRET: "csec",
+      CONNECTOR_SECRET_KEY: secret,
+      APPLE_MAIL_MCP_IMAP_ACCOUNT: "iCloud",
+      APPLE_MAIL_MCP_IMAP_USER: "me@icloud.com",
+      APPLE_MAIL_MCP_IMAP_PASSWORD: "app-password",
+    });
+
+    const calRes = await agent.fetch(
+      rpc("tools/call", { name: "calendar_list_calendars", arguments: {} })
+    );
+    expect(calRes.status).toBe(200);
+    const calBody = (await calRes.json()) as any;
+    const calendars = JSON.parse(calBody.result.content[0].text).calendars;
+    expect(calendars.map((c: any) => `${c.account}:${c.id}`)).toEqual([
+      "iCloud:home",
+      "work@gmail.com:work@gmail.com",
+    ]);
+    expect(received).toHaveLength(0);
+  });
 });
