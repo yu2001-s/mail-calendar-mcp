@@ -342,6 +342,14 @@ describe("ICloudCalendar CalDAV client", () => {
       }
 
       const pathname = new URL(url).pathname;
+      if (method === "GET") {
+        const hit = stored.get(pathname);
+        if (!hit) return new Response("Not Found", { status: 404 });
+        return new Response(hit.ics, {
+          status: 200,
+          headers: { "content-type": "text/calendar; charset=utf-8", etag: hit.etag },
+        });
+      }
       if (method === "REPORT") {
         const uidMatch = /<c:text-match[^>]*>([^<]+)<\/c:text-match>/i.exec(body);
         const items: string[] = [];
@@ -442,6 +450,44 @@ describe("ICloudCalendar CalDAV client", () => {
       query: "partner@acme.com",
     });
     expect(filtered.events.map((e) => e.id)).toEqual(["INV-1"]);
+
+    // Verify REPORT included <c:timezone> so floating times expand in +0800 rather than UTC.
+    const rangeReport = calls.find((c) => c.method === "REPORT" && c.body.includes("time-range"));
+    expect(rangeReport?.body).toContain("<c:timezone>");
+    expect(rangeReport?.body).toContain("TZOFFSETTO:+0800");
+  });
+
+  it("falls back to UID REPORT (without i;octet collation) when resource filename differs from UID", async () => {
+    const kv = memoryKv();
+    const { calls, stored, fetchMock } = mockCaldav();
+    stored.set("/123/calendars/home/renamed-resource.ics", {
+      etag: '"etag-renamed"',
+      ics: [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "UID:FOREIGN-UID@other.com",
+        "SUMMARY:Imported Invite",
+        "DTSTART:20261218T020000Z",
+        "DTEND:20261218T030000Z",
+        "END:VEVENT",
+        "END:VCALENDAR",
+      ].join("\r\n"),
+    });
+    const cal = new ICloudCalendar({
+      user: "me@icloud.com",
+      password: "app-password",
+      store: kv,
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const event = await cal.getEvent("home", "FOREIGN-UID@other.com");
+    expect(event.summary).toBe("Imported Invite");
+    const uidReport = calls.find(
+      (c) => c.method === "REPORT" && c.body.includes("FOREIGN-UID@other.com")
+    );
+    expect(uidReport).toBeDefined();
+    expect(uidReport?.body).not.toContain("i;octet");
   });
 
   it("creates, updates (including KV-only privateNote), responds to, and deletes events", async () => {
