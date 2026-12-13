@@ -517,7 +517,7 @@ describe("ICloudCalendar CalDAV client", () => {
 
     // Verify privateNote is NOT written into the .ics payload sent to CalDAV.
     const putCall = calls.find((c) => c.method === "PUT")!;
-    expect(putCall.headers.get("schedule-reply")).toBe("F");
+    expect(putCall.headers.get("schedule-reply")).toBeNull();
     expect(putCall.body).not.toContain("Secret prep note");
 
     // privateNote-only update updates KV without sending a CalDAV PUT.
@@ -550,6 +550,48 @@ describe("ICloudCalendar CalDAV client", () => {
     });
     expect([...stored.keys()].some((k) => k.includes(created.id))).toBe(false);
     expect(JSON.parse(kv.map.get("caldav:notes:v1") ?? "{}")).toEqual({});
+  });
+
+  it("resolves a strong ETag via PROPFIND when GET returns a weak ETag before DELETE", async () => {
+    const kv = memoryKv();
+    const { calls, stored, fetchMock } = mockCaldav();
+    const weakFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? "GET";
+      const pathname = new URL(url).pathname;
+      if (method === "GET" && stored.has(pathname)) {
+        const hit = stored.get(pathname)!;
+        calls.push({ method, url, headers: new Headers(init?.headers), body: "" });
+        return new Response(hit.ics, {
+          status: 200,
+          headers: { "content-type": "text/calendar; charset=utf-8", etag: `W/${hit.etag}` },
+        });
+      }
+      if (method === "PROPFIND" && stored.has(pathname)) {
+        const hit = stored.get(pathname)!;
+        calls.push({
+          method,
+          url,
+          headers: new Headers(init?.headers),
+          body: String(init?.body ?? ""),
+        });
+        return xmlResponse(
+          `<multistatus xmlns="DAV:"><response><href>${pathname}</href><propstat><prop><getetag>${hit.etag}</getetag></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>`
+        );
+      }
+      return fetchMock(input, init);
+    });
+    const cal = new ICloudCalendar({
+      user: "me@icloud.com",
+      password: "app-password",
+      store: kv,
+      fetch: weakFetch as unknown as typeof fetch,
+    });
+
+    await cal.deleteEvent("home", "EVT-1", "none");
+    const del = calls.find((c) => c.method === "DELETE")!;
+    expect(del.headers.get("if-match")).toBe('"etag-1"');
+    expect(del.headers.get("schedule-reply")).toBeNull();
   });
 
   it("computes busy intervals from writable calendars only", async () => {

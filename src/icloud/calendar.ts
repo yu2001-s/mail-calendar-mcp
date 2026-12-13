@@ -597,7 +597,6 @@ export class ICloudCalendar {
       headers: {
         "content-type": "text/calendar; charset=utf-8",
         "if-none-match": "*",
-        ...(sendUpdates === "none" && { "schedule-reply": "F" }),
       },
     });
     if (input.privateNote !== undefined) {
@@ -671,12 +670,12 @@ export class ICloudCalendar {
       nowMs: this.#now(),
     });
     checkScheduling(sendUpdates, this.#selfAddresses(home), updatedIcs);
+    const etag = await this.#strongEtag(resource);
     await this.#request("PUT", resource.url, {
       body: updatedIcs,
       headers: {
         "content-type": "text/calendar; charset=utf-8",
-        ...(resource.etag && { "if-match": resource.etag }),
-        ...(sendUpdates === "none" && { "schedule-reply": "F" }),
+        ...(etag && { "if-match": etag }),
       },
     });
 
@@ -706,6 +705,7 @@ export class ICloudCalendar {
     }
     const { resource, uid, recurrenceId } = await this.#resolveEventResource(cal, eventId);
     checkScheduling(sendUpdates, this.#selfAddresses(await this.#homeInfo()), resource.ics);
+    const etag = await this.#strongEtag(resource);
     if (recurrenceId) {
       const updatedIcs = excludeOccurrenceICal(
         resource.ics,
@@ -717,8 +717,7 @@ export class ICloudCalendar {
         body: updatedIcs,
         headers: {
           "content-type": "text/calendar; charset=utf-8",
-          ...(resource.etag && { "if-match": resource.etag }),
-          ...(sendUpdates === "none" && { "schedule-reply": "F" }),
+          ...(etag && { "if-match": etag }),
         },
       });
     } else {
@@ -727,8 +726,7 @@ export class ICloudCalendar {
         throw new Error("Cannot delete a series without its master.");
       await this.#request("DELETE", resource.url, {
         headers: {
-          ...(resource.etag && { "if-match": resource.etag }),
-          ...(sendUpdates === "none" && { "schedule-reply": "F" }),
+          ...(etag && { "if-match": etag }),
         },
         allow: [404],
       });
@@ -758,11 +756,12 @@ export class ICloudCalendar {
       comment,
       nowMs: this.#now(),
     });
+    const etag = await this.#strongEtag(resource);
     await this.#request("PUT", resource.url, {
       body: updatedIcs,
       headers: {
         "content-type": "text/calendar; charset=utf-8",
-        ...(resource.etag && { "if-match": resource.etag }),
+        ...(etag && { "if-match": etag }),
         ...(sendUpdates === "none" && { "schedule-reply": "F" }),
       },
     });
@@ -861,6 +860,19 @@ export class ICloudCalendar {
     return { busy, calendars: checked };
   }
 
+  async #strongEtag(resource: FetchedResource): Promise<string | undefined> {
+    const direct = strongEtag(resource.etag);
+    if (direct) return direct;
+    // Compressed HTTP GET responses often weaken ETags to W/"...", which RFC 9110
+    // rejects with 412 in If-Match. PROPFIND returns the strong CalDAV getetag in XML.
+    try {
+      const answer = await this.#dav("PROPFIND", resource.url, "0", propfind("<d:getetag/>"));
+      return strongEtag(tag(okPropstats(answer.text), "getetag"));
+    } catch {
+      return undefined;
+    }
+  }
+
   async #dav(method: string, url: string, depth: string, body: string) {
     const answer = await this.#request(method, url, {
       body,
@@ -949,6 +961,12 @@ function checkScheduling(
       'iCloud CalDAV does not support externalOnly or guaranteed silent organizer changes with guests. Use sendUpdates: "all" or Google Calendar.'
     );
   }
+}
+
+function strongEtag(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed || /^W\//i.test(trimmed)) return undefined;
+  return trimmed;
 }
 
 function noteKey(calendarId: string, uid: string): string {
