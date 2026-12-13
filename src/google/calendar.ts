@@ -9,7 +9,7 @@ const BATCH = "https://www.googleapis.com/batch/calendar/v3";
 const MAX_DESCRIPTION_CHARS = 8000;
 const CALENDAR_LIST_TTL_MS = 10 * 60 * 1000;
 
-interface CalendarEntry {
+export interface CalendarEntry {
   account: string;
   id: string;
   summary: string;
@@ -89,7 +89,7 @@ export function shiftTime(value: string, { days = 0, minutes = 0 }): string {
 }
 
 /** An RFC 3339 bound for event queries; dates must carry an offset. */
-function bound(value: string | undefined, name: string): string | undefined {
+export function bound(value: string | undefined, name: string): string | undefined {
   if (!value) return undefined;
   const match = DATE_TIME.exec(value);
   if (!match?.[7]) {
@@ -154,7 +154,7 @@ export function inZone(
 }
 
 /** The offset in minutes of an ISO date-time such as ...+08:00 or ...Z. */
-function offsetOf(value: string): number {
+export function offsetOf(value: string): number {
   const match = /(Z|([+-])(\d{2}):(\d{2}))$/.exec(value);
   if (!match || match[1] === "Z") return 0;
   return (match[2] === "-" ? -1 : 1) * (Number(match[3]) * 60 + Number(match[4]));
@@ -597,15 +597,15 @@ export class Calendar {
     return eventView(account, calendarId, event);
   }
 
-  async findFreeTime(
+  async busyIntervals(
     accounts: string[],
-    args: { timeMin: string; timeMax: string; durationMinutes?: number; calendarIds?: string[] }
-  ) {
+    args: { timeMin: string; timeMax: string; calendarIds?: string[] }
+  ): Promise<{
+    busy: Array<{ start: number; end: number }>;
+    calendars: Array<{ account: string; calendarId: string; busy: number; error?: string }>;
+  }> {
     const timeMin = bound(args.timeMin, "timeMin")!;
     const timeMax = bound(args.timeMax, "timeMax")!;
-    const from = Date.parse(timeMin);
-    const to = Date.parse(timeMax);
-    if (!(to > from)) throw new Error("timeMax must be after timeMin.");
     const busy: Array<{ start: number; end: number }> = [];
     const checked: Array<{ account: string; calendarId: string; busy: number; error?: string }> =
       [];
@@ -646,6 +646,23 @@ export class Calendar {
         }
       })
     );
+    return { busy, calendars: checked };
+  }
+
+  async findFreeTime(
+    accounts: string[],
+    args: { timeMin: string; timeMax: string; durationMinutes?: number; calendarIds?: string[] }
+  ) {
+    const timeMin = bound(args.timeMin, "timeMin")!;
+    const timeMax = bound(args.timeMax, "timeMax")!;
+    const from = Date.parse(timeMin);
+    const to = Date.parse(timeMax);
+    if (!(to > from)) throw new Error("timeMax must be after timeMin.");
+    const { busy, calendars: checked } = await this.busyIntervals(accounts, {
+      timeMin,
+      timeMax,
+      calendarIds: args.calendarIds,
+    });
     const minMs = (args.durationMinutes ?? 30) * 60000;
     // Answer in the offset the question was asked in.
     const offset = offsetOf(timeMin);

@@ -21,6 +21,7 @@ import {
 import { loadContext, type ConnectorContext, type Preferences } from "../icloud/context.js";
 import { kvSettingsStore } from "../icloud/settings.js";
 import { ICloudContacts } from "../icloud/contacts.js";
+import { ICloudCalendar } from "../icloud/calendar.js";
 import type { GoogleAccounts } from "../google/accounts.js";
 import { createConnectorServer } from "../mcp/server.js";
 import { MailWatcher, type WatchClient, type WatchStorage } from "../icloud/listeners.js";
@@ -118,6 +119,7 @@ export class MailSession {
   private context?: ConnectorContext;
   private watcher?: MailWatcher;
   private contacts?: ICloudContacts;
+  private calendar?: ICloudCalendar;
   /** Kept with the object so Google access tokens are reused across requests. */
   private google?: GoogleAccounts | null;
 
@@ -170,6 +172,19 @@ export class MailSession {
     return this.contacts;
   }
 
+  /** The iCloud account's Calendars over CalDAV, using the same app-specific password. */
+  private icloudCalendar(ctx: ConnectorContext): ICloudCalendar {
+    const imap = resolveImapConfig(process.env, ctx.account);
+    this.calendar ??= new ICloudCalendar({
+      account: ctx.account,
+      user: imap.user,
+      password: imap.pass,
+      store: this.env.OAUTH_KV,
+      addresses: () => ctx.settings.addresses,
+    });
+    return this.calendar;
+  }
+
   private googleAccounts(origin: string | undefined): GoogleAccounts | undefined {
     if (this.google === undefined) this.google = googleAccountsFor(this.env) ?? null;
     if (this.google) this.google.manageUrl = `${origin ?? ""}/accounts`;
@@ -199,6 +214,7 @@ export class MailSession {
         icloud,
         google: this.googleAccounts(origin),
         contacts: icloud && this.icloudContacts(icloud),
+        icloudCalendar: icloud && this.icloudCalendar(icloud),
       },
       {
         websiteUrl: origin && `${origin}/`,

@@ -18,10 +18,11 @@ import {
 } from "@cloudflare/workers-oauth-provider";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { GoogleAccounts } from "../google/accounts.js";
+import type { ICloudCalendar } from "../icloud/calendar.js";
 import { isAllowedRedirect, parseRedirectList } from "../icloud/redirects.js";
 import { parseGmailId } from "../mail/ids.js";
 import { createConnectorServer } from "../mcp/server.js";
-import { edgeGoogleAccounts, handleAccounts } from "./accounts.js";
+import { edgeGoogleAccounts, edgeICloudCalendar, handleAccounts } from "./accounts.js";
 import { consentPage, messagePage, retryPage } from "./consent.js";
 import { CONNECTOR_TITLE } from "../mcp/identity.js";
 import { homePage, privacyPage } from "./pages.js";
@@ -76,8 +77,7 @@ export interface Env {
   [key: string]: unknown;
 }
 
-const PURE_GOOGLE_TOOLS = new Set([
-  "set_account_nickname",
+const CALENDAR_TOOLS = new Set([
   "calendar_list_calendars",
   "calendar_list_events",
   "calendar_get_event",
@@ -125,17 +125,23 @@ function cursorAccounts(cursor: unknown): string[] | null {
 }
 
 /**
- * True when an MCP JSON-RPC tools/call only touches Gmail or Google Calendar
- * (never iCloud IMAP/SMTP/settings/CardDAV) and can run directly in the edge
- * Worker without hopping to the single US-East Durable Object.
+ * True when an MCP JSON-RPC tools/call only touches HTTP backends (Gmail,
+ * Google Calendar, or iCloud CalDAV — never IMAP/SMTP/settings/CardDAV) and
+ * can run directly in the edge Worker without hopping to the US-East Durable Object.
  */
-async function isPureGoogleEdgeCall(body: unknown, google: GoogleAccounts): Promise<boolean> {
+async function isEdgeFastCall(
+  body: unknown,
+  google: GoogleAccounts | undefined,
+  icloudCalendar: ICloudCalendar | undefined
+): Promise<boolean> {
   if (!body || typeof body !== "object" || Array.isArray(body)) return false;
   const rpc = body as { method?: unknown; params?: { name?: unknown; arguments?: unknown } };
   if (rpc.method !== "tools/call") return false;
   const name = rpc.params?.name;
   if (typeof name !== "string") return false;
-  if (PURE_GOOGLE_TOOLS.has(name)) return true;
+  if (CALENDAR_TOOLS.has(name)) return Boolean(google || icloudCalendar);
+  if (!google) return false;
+  if (name === "set_account_nickname") return true;
   const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
   switch (name) {
     case "mail_read":
@@ -162,17 +168,18 @@ async function handleAtEdge(
   request: Request,
   parsedBody: unknown,
   env: Env,
-  google: GoogleAccounts,
+  services: {
+    google?: GoogleAccounts;
+    icloudCalendar?: ICloudCalendar;
+    icloudAddresses?: () => string[];
+  },
   origin: string | undefined
 ): Promise<Response> {
-  const server = await createConnectorServer(
-    { google },
-    {
-      websiteUrl: origin && `${origin}/`,
-      uploads: origin ? workerUploads(env, origin) : undefined,
-      skipInstructions: true,
-    }
-  );
+  const server = await createConnectorServer(services, {
+    websiteUrl: origin && `${origin}/`,
+    uploads: origin ? workerUploads(env, origin) : undefined,
+    skipInstructions: true,
+  });
   const transport = new WebStandardStreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,
@@ -212,15 +219,25 @@ const mcpHandler = {
     }
     const origin = publicOrigin(env, ctx.viaBinding ? undefined : request);
     const google = edgeGoogleAccounts(env, origin);
-    if (google) {
+    const icloudCal = edgeICloudCalendar(env);
+    if (google || icloudCal) {
       let parsedBody: unknown;
       try {
         parsedBody = await request.clone().json();
       } catch {
         // Let the DO / transport return the standard JSON-RPC parse error.
       }
-      if (parsedBody !== undefined && (await isPureGoogleEdgeCall(parsedBody, google))) {
-        return handleAtEdge(request, parsedBody, env, google, origin);
+      if (
+        parsedBody !== undefined &&
+        (await isEdgeFastCall(parsedBody, google, icloudCal?.calendar))
+      ) {
+        return handleAtEdge(
+          request,
+          parsedBody,
+          env,
+          { google, icloudCalendar: icloudCal?.calendar, icloudAddresses: icloudCal?.addresses },
+          origin
+        );
       }
     }
     // One instance for all accounts, created near iCloud's IMAP servers.

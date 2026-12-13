@@ -8,6 +8,7 @@
  */
 import { GoogleAccounts, kvGoogleAccountStore } from "../google/accounts.js";
 import { importSecretKey } from "../google/crypto.js";
+import { ICloudCalendar } from "../icloud/calendar.js";
 import {
   exchangeCode,
   googleAuthUrl,
@@ -48,6 +49,74 @@ function googleConfig(env: Env): GoogleClientConfig {
 }
 
 const edgeGoogleCache = new WeakMap<object, { key: string; accounts: GoogleAccounts }>();
+const edgeICloudCalendarCache = new WeakMap<
+  object,
+  { key: string; calendar: ICloudCalendar; addresses: string[] }
+>();
+
+function parseICloudAddresses(env: Env): string[] {
+  const out = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim().toLowerCase();
+    if (trimmed.includes("@")) out.add(trimmed);
+  };
+  add(env.APPLE_MAIL_MCP_IMAP_USER);
+  if (typeof env.APPLE_MAIL_MCP_ALLOWED_FROM === "string") {
+    for (const part of env.APPLE_MAIL_MCP_ALLOWED_FROM.split(",")) add(part);
+  }
+  if (typeof env.ICLOUD_MAIL_PREFERENCES === "string") {
+    try {
+      const prefs = JSON.parse(env.ICLOUD_MAIL_PREFERENCES) as {
+        primaryAddress?: unknown;
+        signatures?: Record<string, unknown>;
+      };
+      add(prefs.primaryAddress);
+      if (prefs.signatures && typeof prefs.signatures === "object") {
+        for (const addr of Object.keys(prefs.signatures)) add(addr);
+      }
+    } catch {
+      // Ignore malformed preferences here; MailSession reports setup errors.
+    }
+  }
+  return [...out];
+}
+
+/** Isolate-cached iCloud CalDAV client for edge Worker calendar calls. */
+export function edgeICloudCalendar(
+  env: Env
+): { calendar: ICloudCalendar; addresses: () => string[] } | undefined {
+  const user =
+    typeof env.APPLE_MAIL_MCP_IMAP_USER === "string" ? env.APPLE_MAIL_MCP_IMAP_USER.trim() : "";
+  const password =
+    typeof env.APPLE_MAIL_MCP_IMAP_PASSWORD === "string" ? env.APPLE_MAIL_MCP_IMAP_PASSWORD : "";
+  if (!user || !password || !env.OAUTH_KV) return undefined;
+  const account =
+    (typeof env.APPLE_MAIL_MCP_IMAP_ACCOUNT === "string" &&
+      env.APPLE_MAIL_MCP_IMAP_ACCOUNT.trim()) ||
+    "iCloud";
+  const cacheKey = JSON.stringify([
+    account,
+    user,
+    password,
+    env.ICLOUD_MAIL_PREFERENCES ?? "",
+    env.APPLE_MAIL_MCP_ALLOWED_FROM ?? "",
+  ]);
+  const existing = edgeICloudCalendarCache.get(env.OAUTH_KV);
+  if (existing && existing.key === cacheKey) {
+    return { calendar: existing.calendar, addresses: () => existing.addresses };
+  }
+  const addresses = parseICloudAddresses(env);
+  const calendar = new ICloudCalendar({
+    account,
+    user,
+    password,
+    store: env.OAUTH_KV,
+    addresses: () => addresses,
+  });
+  edgeICloudCalendarCache.set(env.OAUTH_KV, { key: cacheKey, calendar, addresses });
+  return { calendar, addresses: () => addresses };
+}
 
 /** Linked Google accounts backed by the Worker's KV, or undefined when Google is not set up. */
 export function googleAccountsFor(env: Env, origin?: string, fetchImpl?: Fetch) {
