@@ -219,14 +219,20 @@ const mcpHandler = {
     }
     const origin = publicOrigin(env, ctx.viaBinding ? undefined : request);
     const google = edgeGoogleAccounts(env, origin);
-    const icloudCal = edgeICloudCalendar(env);
-    if (google || icloudCal) {
+    if (google || env.ICLOUD_MAIL_PREFERENCES) {
       let parsedBody: unknown;
       try {
         parsedBody = await request.clone().json();
       } catch {
         // Let the DO / transport return the standard JSON-RPC parse error.
       }
+      const rpc = parsedBody as { method?: string; params?: { name?: string } } | undefined;
+      const icloudCal =
+        env.ICLOUD_MAIL_PREFERENCES &&
+        rpc?.method === "tools/call" &&
+        CALENDAR_TOOLS.has(rpc.params?.name ?? "")
+          ? await edgeICloudCalendar(env)
+          : undefined;
       if (
         parsedBody !== undefined &&
         (await isEdgeFastCall(parsedBody, google, icloudCal?.calendar))

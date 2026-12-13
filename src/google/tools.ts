@@ -7,8 +7,13 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { registerTool, toolResult } from "../mcp/tooling.js";
 import type { ICloudCalendar } from "../icloud/calendar.js";
-import { accountName, type GoogleAccounts, type GoogleAccountSummary } from "./accounts.js";
-import { atOffset, bound, Calendar, freeWindows, mergedIntervals, offsetOf } from "./calendar.js";
+import {
+  NoGoogleAccounts,
+  accountName,
+  type GoogleAccounts,
+  type GoogleAccountSummary,
+} from "./accounts.js";
+import { availability, bound, Calendar } from "./calendar.js";
 
 type Kind = "read" | "write" | "destructive";
 
@@ -79,6 +84,16 @@ export function registerGoogleTools(
     return (icloudAddresses?.() ?? []).some((addr) => addr.trim().toLowerCase() === wanted);
   }
 
+  async function googleTargetsOrEmpty() {
+    if (!google) return [];
+    try {
+      return await google.resolveAll(undefined, "calendar");
+    } catch (error) {
+      if (icloudCalendar && error instanceof NoGoogleAccounts) return [];
+      throw error;
+    }
+  }
+
   async function resolveReadTargets(
     selector?: string
   ): Promise<{ icloud: boolean; google: string[] }> {
@@ -89,9 +104,7 @@ export function registerGoogleTools(
         `"${selector}" is not a configured calendar account.${icloudCalendar ? ` Available: ${icloudCalendar.accountName}.` : ""}`
       );
     }
-    const googleTargets = google
-      ? await google.resolveAll(undefined, "calendar").catch(() => [])
-      : [];
+    const googleTargets = await googleTargetsOrEmpty();
     const hasIcloud = Boolean(icloudCalendar);
     if (!hasIcloud && !googleTargets.length) {
       if (google) await google.resolveAll(undefined, "calendar");
@@ -110,9 +123,7 @@ export function registerGoogleTools(
         `"${selector}" is not a configured calendar account.${icloudCalendar ? ` Available: ${icloudCalendar.accountName}.` : ""}`
       );
     }
-    const googleTargets = google
-      ? await google.resolveAll(undefined, "calendar").catch(() => [])
-      : [];
+    const googleTargets = await googleTargetsOrEmpty();
     if (icloudCalendar && googleTargets.length === 0) return { kind: "icloud" };
     if (!icloudCalendar && googleTargets.length === 1) {
       return { kind: "google", email: googleTargets[0] };
@@ -180,7 +191,7 @@ export function registerGoogleTools(
       .enum(["all", "externalOnly", "none"])
       .optional()
       .describe(
-        "Whether to email attendees about the change (Google: all/externalOnly/none; iCloud: none suppresses scheduling replies). Default all."
+        "Default all. Only Google supports externalOnly. iCloud requires all for organizer changes involving guests. Use none for solo events, private notes or suppressing an RSVP reply."
       );
   const eventFields = {
     summary: z.string().max(1024).optional().describe("Title (visible to all guests)."),
@@ -269,7 +280,7 @@ export function registerGoogleTools(
   );
   tool(
     "calendar_list_events",
-    "List iCloud and Google Calendar events in a time range, expanded into single occurrences and sorted by start. Without account, merges every connected account's shown calendars; without calendarId, covers each account's shown calendars. Starts from now when timeMin is omitted. Each event carries its account and calendarId for follow-up calls.",
+    "List iCloud and Google Calendar events in a time range, expanded into single occurrences and sorted by start. Without account, merges every connected account's shown calendars; without calendarId, covers each account's shown calendars. Starts from now when timeMin is omitted. Each event carries its account and calendarId. For recurring events, id selects one occurrence, including the first, and recurringEventId selects the entire series.",
     {
       account: anyAccount(),
       calendarId: z.string().optional().describe("One calendar; default: all shown calendars."),
@@ -415,7 +426,7 @@ export function registerGoogleTools(
   );
   tool(
     "calendar_delete_event",
-    "Delete an iCloud or Google Calendar event (or cancel it for its guests). Only when the user asked.",
+    "Delete an iCloud or Google Calendar event (or cancel it for its guests). Use an occurrence ID to delete one instance or recurringEventId to delete the entire series. Only when the user asked.",
     {
       account: account(),
       calendarId: calendarId(),
@@ -475,7 +486,7 @@ export function registerGoogleTools(
   );
   tool(
     "calendar_find_free_time",
-    "Find time free on all of the user's calendars (iCloud and Google) between timeMin and timeMax (events shown as free are ignored). Without account, combines every connected account. Returns free windows of at least durationMinutes and the merged busy times; working hours are not applied.",
+    "Find time free on all of the user's calendars (iCloud and Google) between timeMin and timeMax (events shown as free are ignored). Without account, combines every connected account. Returns merged busy times and free windows of at least durationMinutes. If any calendar fails, incomplete is true and free is empty. Working hours are not applied.",
     {
       account: anyAccount(),
       timeMin: z.string().describe("ISO date-time with offset."),
@@ -525,24 +536,13 @@ export function registerGoogleTools(
           : Promise.resolve({ busy: [], calendars: [] }),
       ]);
 
-      const busy = [...icloudBusy.busy, ...googleBusy.busy];
-      const minMs = (args.durationMinutes ?? 30) * 60000;
-      const offset = offsetOf(timeMin);
-      const iso = (ms: number) => atOffset(ms, offset);
-      return {
+      return availability(
         timeMin,
         timeMax,
-        durationMinutes: args.durationMinutes ?? 30,
-        free: freeWindows(busy, from, to, minMs).map((window) => ({
-          start: iso(window.start),
-          end: iso(window.end),
-          minutes: Math.round((window.end - window.start) / 60000),
-        })),
-        busy: mergedIntervals(busy)
-          .filter((interval) => interval.end > from && interval.start < to)
-          .map((interval) => ({ start: iso(interval.start), end: iso(interval.end) })),
-        calendars: [...icloudBusy.calendars, ...googleBusy.calendars],
-      };
+        args.durationMinutes,
+        [...icloudBusy.busy, ...googleBusy.busy],
+        [...icloudBusy.calendars, ...googleBusy.calendars]
+      );
     }
   );
 }

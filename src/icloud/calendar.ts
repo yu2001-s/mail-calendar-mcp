@@ -21,6 +21,11 @@ import {
   findTargetVEvent,
   formatICalUtc,
   getProp,
+  getProps,
+  midnight,
+  zoneComponent,
+  serializeICal,
+  setProp,
   mailtoAddress,
   parseICal,
   respondEventICal,
@@ -42,6 +47,7 @@ const DEFAULT_SPAN_MS = 365 * 86_400_000;
 interface KvLike {
   get(key: string): Promise<string | null>;
   put(key: string, value: string): Promise<void>;
+  delete?(key: string): Promise<void>;
 }
 
 export interface ICloudCalendarOptions {
@@ -180,34 +186,59 @@ export class ICloudCalendar {
     return { homeUrl, userAddresses };
   }
 
-  async #loadNotes(): Promise<Record<string, string>> {
-    if (this.#notesCache && this.#now() - this.#notesCache.at < NOTES_CACHE_TTL_MS) {
+  #legacyLoading?: Promise<Record<string, string>>;
+  async #legacyNotes(): Promise<Record<string, string>> {
+    if (this.#notesCache && this.#now() - this.#notesCache.at < NOTES_CACHE_TTL_MS)
       return this.#notesCache.notes;
+    if (this.#legacyLoading) return this.#legacyLoading;
+    this.#legacyLoading = this.options.store.get(NOTES_KEY).then((raw) => {
+      const notes = raw === null ? {} : JSON.parse(raw);
+      if (!notes || typeof notes !== "object" || Array.isArray(notes))
+        throw new Error("Invalid legacy calendar notes.");
+      this.#notesCache = { at: this.#now(), notes };
+      return notes;
+    });
+    try {
+      return await this.#legacyLoading;
+    } finally {
+      this.#legacyLoading = undefined;
     }
-    const raw = await this.options.store.get(NOTES_KEY).catch(() => null);
-    let notes: Record<string, string> = {};
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          notes = parsed as Record<string, string>;
-        }
-      } catch {
-        notes = {};
-      }
-    }
-    this.#notesCache = { at: this.#now(), notes };
-    return notes;
   }
 
-  async #setPrivateNote(calendarId: string, uid: string, note: string | undefined): Promise<void> {
-    const notes = { ...(await this.#loadNotes()) };
-    const key = noteKey(calendarId, uid);
-    const trimmed = note?.trim();
-    if (trimmed) notes[key] = trimmed;
-    else delete notes[key];
-    await this.options.store.put(NOTES_KEY, JSON.stringify(notes));
-    this.#notesCache = { at: this.#now(), notes };
+  #noteKey(calendarId: string, uid: string) {
+    return (
+      "caldav:note:v2:" +
+      [this.options.user.toLowerCase(), calendarId, uid].map(encodeURIComponent).join(":")
+    );
+  }
+  async #note(calendarId: string, uid: string) {
+    const value = await this.options.store.get(this.#noteKey(calendarId, uid));
+    return value === null
+      ? (await this.#legacyNotes())[noteKey(calendarId, uid)]
+      : value || undefined;
+  }
+
+  async #setPrivateNote(
+    calendarId: string,
+    uid: string,
+    note: string | undefined,
+    committed = false
+  ) {
+    const store = this.options.store;
+    const key = this.#noteKey(calendarId, uid);
+    try {
+      const value = note?.trim() ?? "";
+      // Keep a tombstone when deletion would expose an old v1 value.
+      if (!value && store.delete && !(await this.#legacyNotes())[noteKey(calendarId, uid)])
+        await store.delete(key);
+      else await store.put(key, value);
+    } catch (error) {
+      if (!committed) throw error;
+      throw new Error(
+        `CalDAV change succeeded for ${uid}, but saving the private note failed: ${error instanceof Error ? error.message : String(error)}`,
+        { cause: error }
+      );
+    }
   }
 
   async listCalendars(useCache = false): Promise<CalendarEntry[]> {
@@ -361,12 +392,11 @@ export class ICloudCalendar {
     if (Number.isNaN(startMs) || Number.isNaN(endMs)) {
       throw new Error("timeMin and timeMax must be valid ISO date-times.");
     }
-    const [home, calendars, notes] = await Promise.all([
+    const [home, calendars] = await Promise.all([
       this.#homeInfo(),
       args.calendarId
         ? this.#resolveCalendar(args.calendarId).then((c) => [c])
         : this.#listCalendarEntries(true),
-      this.#loadNotes(),
     ]);
     const selfAddresses = this.#selfAddresses(home);
     const startUtc = formatICalUtc(startMs);
@@ -374,36 +404,61 @@ export class ICloudCalendar {
     const requestedOffset = args.timeMin ? offsetOf(args.timeMin) : undefined;
 
     const events: ICloudEventView[] = [];
+
     const errors: Array<{ account: string; calendarId?: string; error: string }> = [];
     await Promise.all(
       calendars.map(async (cal) => {
         try {
-          const vtz = buildQueryVTimezone(args.timeZone ?? cal.timeZone, requestedOffset, startMs);
-          const answer = await this.#dav(
-            "REPORT",
-            cal.url,
-            "1",
-            calendarRangeReport(startUtc, endUtc, vtz)
+          const vtz = buildQueryVTimezone(
+            args.timeZone ?? cal.timeZone,
+            requestedOffset,
+            startMs,
+            endMs
           );
-          for (const r of davResponses(answer.text)) {
-            const ok = okPropstats(r.body);
-            const ics = tag(ok, "calendar-data");
-            if (!ics) continue;
-            for (const vcal of parseICal(ics)) {
-              if (vcal.type !== "VCALENDAR") continue;
-              for (const child of vcal.children) {
-                if (child.type !== "VEVENT") continue;
-                const uid = getProp(child, "UID")?.value.trim();
-                const view = veventToView(this.accountName, cal.id, child, vcal, {
-                  displayZone: args.timeZone,
-                  calendarZone: cal.timeZone,
-                  selfAddresses,
-                  privateNote: uid ? notes[noteKey(cal.id, uid)] : undefined,
-                });
-                if (!view) continue;
-                if (args.query && !matchesQuery(view, args.query)) continue;
-                events.push(view);
-              }
+          // Expansion can strip both the recurrence rule and the first RECURRENCE-ID.
+          // Read the original range once, expanding only calendars that contain series.
+          const range = async (expand: boolean) => {
+            const answer = await this.#dav(
+              "REPORT",
+              cal.url,
+              "1",
+              calendarRangeReport(startUtc, endUtc, vtz, expand)
+            );
+            return davResponses(answer.text)
+              .flatMap((r) => parseICal(tag(okPropstats(r.body), "calendar-data") ?? ""))
+              .filter((v) => v.type === "VCALENDAR");
+          };
+          const originals = await range(false);
+          const series = new Set<string>();
+          for (const vcal of originals) {
+            const seen = new Set<string>();
+            for (const event of vcal.children.filter((c) => c.type === "VEVENT")) {
+              const uid = getProp(event, "UID")?.value;
+              if (!uid) continue;
+              if (
+                seen.has(uid) ||
+                getProp(event, "RRULE") ||
+                getProp(event, "RDATE") ||
+                getProp(event, "RECURRENCE-ID")
+              )
+                series.add(uid);
+              seen.add(uid);
+            }
+          }
+          for (const vcal of series.size ? await range(true) : originals) {
+            for (const child of vcal.children) {
+              if (child.type !== "VEVENT") continue;
+              const uid = getProp(child, "UID")?.value.trim();
+              const start = getProp(child, "DTSTART");
+              if (uid && series.has(uid) && start && !getProp(child, "RECURRENCE-ID"))
+                setProp(child, "RECURRENCE-ID", start.value, start.params);
+              const view = veventToView(this.accountName, cal.id, child, vcal, {
+                displayZone: args.timeZone,
+                calendarZone: cal.timeZone,
+                selfAddresses,
+              });
+              if (!view) continue;
+              events.push(view);
             }
           }
         } catch (error) {
@@ -418,9 +473,35 @@ export class ICloudCalendar {
 
     events.sort((a, b) => eventStartMs(a) - eventStartMs(b));
     const maxResults = args.maxResults ?? 50;
+    const page: ICloudEventView[] = [];
+    const notes = new Map<string, Promise<string | undefined>>();
+    // Query searches private notes too. Bound both outstanding reads and total KV work.
+    let index = 0;
+    while (index < events.length && page.length <= maxResults) {
+      const batch = events.slice(
+        index,
+        index + Math.min(6, args.query ? 6 : maxResults - page.length)
+      );
+      if (!batch.length) break;
+      await Promise.all(
+        batch.map(async (event) => {
+          const uid = decodeEventSegment(event.recurringEventId ?? event.id);
+          const key = this.#noteKey(event.calendarId, uid);
+          if (!notes.has(key)) {
+            if (notes.size >= 250)
+              throw new Error("Too many private notes to search. Narrow the calendar time range.");
+            notes.set(key, this.#note(event.calendarId, uid));
+          }
+          const note = await notes.get(key);
+          if (note) event.privateNote = note;
+        })
+      );
+      page.push(...batch.filter((event) => !args.query || matchesQuery(event, args.query)));
+      index += batch.length;
+    }
     return {
-      events: events.slice(0, maxResults),
-      truncated: events.length > maxResults,
+      events: page.slice(0, maxResults),
+      truncated: page.length > maxResults || index < events.length,
       errors,
     };
   }
@@ -431,7 +512,7 @@ export class ICloudCalendar {
     const direct = await this.#request("GET", directUrl, { allow: [404] });
     if (direct.response.status !== 404) {
       const ics = await direct.response.text();
-      if (ics.includes("BEGIN:VCALENDAR")) {
+      if (matchesUid(ics, uid)) {
         return {
           href: new URL(direct.url).pathname,
           url: direct.url,
@@ -442,18 +523,22 @@ export class ICloudCalendar {
     }
     // Fallback for events whose resource filename differs from their UID.
     const answer = await this.#dav("REPORT", cal.url, "1", calendarUidReport(uid));
+    const matches = new Map<string, FetchedResource>();
     for (const r of davResponses(answer.text)) {
       const ok = okPropstats(r.body);
       const ics = tag(ok, "calendar-data");
-      if (!ics) continue;
-      return {
+      if (!ics || !matchesUid(ics, uid)) continue;
+      const url = new URL(r.href, answer.url).href;
+      matches.set(url, {
         href: r.href,
-        url: new URL(r.href, answer.url).href,
+        url,
         etag: tag(ok, "getetag"),
         ics,
-      };
+      });
     }
-    return undefined;
+    if (matches.size > 1)
+      throw new Error(`Ambiguous iCloud UID "${uid}" matches multiple resources.`);
+    return matches.values().next().value;
   }
 
   async #resolveEventResource(
@@ -476,19 +561,16 @@ export class ICloudCalendar {
   }
 
   async getEvent(calendarId: string | undefined, eventId: string): Promise<ICloudEventView> {
-    const [home, cal, notes] = await Promise.all([
-      this.#homeInfo(),
-      this.#resolveCalendar(calendarId),
-      this.#loadNotes(),
-    ]);
+    const [home, cal] = await Promise.all([this.#homeInfo(), this.#resolveCalendar(calendarId)]);
     const { resource, uid, recurrenceId } = await this.#resolveEventResource(cal, eventId);
     const vcal = parseICal(resource.ics).find((c) => c.type === "VCALENDAR");
-    const found = vcal && findTargetVEvent(vcal, recurrenceId);
+    const found = vcal && findTargetVEvent(vcal, recurrenceId, cal.timeZone);
     if (!vcal || !found) throw new Error(`iCloud event "${eventId}" has no VEVENT data.`);
     const view = veventToView(this.accountName, cal.id, found.vevent, vcal, {
+      occurrenceId: eventId,
       calendarZone: cal.timeZone,
       selfAddresses: this.#selfAddresses(home),
-      privateNote: notes[noteKey(cal.id, uid)],
+      privateNote: await this.#note(cal.id, uid),
     });
     if (!view) throw new Error(`iCloud event "${eventId}" could not be parsed.`);
     return view;
@@ -508,6 +590,7 @@ export class ICloudCalendar {
       organizerEmail: this.#organizerEmail(home),
       nowMs: this.#now(),
     });
+    checkScheduling(sendUpdates, this.#selfAddresses(home), ics);
     const url = new URL(`${encodeURIComponent(uid)}.ics`, cal.url).href;
     await this.#request("PUT", url, {
       body: ics,
@@ -518,7 +601,7 @@ export class ICloudCalendar {
       },
     });
     if (input.privateNote !== undefined) {
-      await this.#setPrivateNote(cal.id, uid, input.privateNote);
+      await this.#setPrivateNote(cal.id, uid, input.privateNote, true);
     }
     const vcal = parseICal(ics).find((c) => c.type === "VCALENDAR")!;
     const vevent = vcal.children.find((c) => c.type === "VEVENT")!;
@@ -557,19 +640,16 @@ export class ICloudCalendar {
       throw new Error("Give at least one field to change.");
     }
 
-    const [home, cal, notes] = await Promise.all([
-      this.#homeInfo(),
-      this.#resolveCalendar(calendarId),
-      this.#loadNotes(),
-    ]);
+    const [home, cal] = await Promise.all([this.#homeInfo(), this.#resolveCalendar(calendarId)]);
     const { resource, uid, recurrenceId } = await this.#resolveEventResource(cal, eventId);
 
     // privateNote-only update: keep it purely in KV without touching CalDAV.
     if (!hasCalField && input.privateNote !== undefined) {
-      await this.#setPrivateNote(cal.id, uid, input.privateNote);
       const vcal = parseICal(resource.ics).find((c) => c.type === "VCALENDAR")!;
-      const found = findTargetVEvent(vcal, recurrenceId)!;
+      const found = findTargetVEvent(vcal, recurrenceId, cal.timeZone)!;
+      await this.#setPrivateNote(cal.id, uid, input.privateNote);
       return veventToView(this.accountName, cal.id, found.vevent, vcal, {
+        occurrenceId: eventId,
         calendarZone: cal.timeZone,
         selfAddresses: this.#selfAddresses(home),
         privateNote: input.privateNote.trim() || undefined,
@@ -579,12 +659,18 @@ export class ICloudCalendar {
     if (cal.accessRole === "reader") {
       throw new Error(`iCloud calendar "${cal.summary}" is read-only.`);
     }
+    checkScheduling(sendUpdates, this.#selfAddresses(home), resource.ics, [
+      ...(input.addAttendees ?? []),
+      ...(input.removeAttendees ?? []),
+    ]);
+    let privateNote = input.privateNote === undefined ? await this.#note(cal.id, uid) : undefined;
     const updatedIcs = updateEventICal(resource.ics, input, {
       recurrenceId,
       calendarZone: cal.timeZone,
       organizerEmail: this.#organizerEmail(home),
       nowMs: this.#now(),
     });
+    checkScheduling(sendUpdates, this.#selfAddresses(home), updatedIcs);
     await this.#request("PUT", resource.url, {
       body: updatedIcs,
       headers: {
@@ -593,14 +679,15 @@ export class ICloudCalendar {
         ...(sendUpdates === "none" && { "schedule-reply": "F" }),
       },
     });
-    let privateNote: string | undefined = notes[noteKey(cal.id, uid)];
+
     if (input.privateNote !== undefined) {
-      await this.#setPrivateNote(cal.id, uid, input.privateNote);
+      await this.#setPrivateNote(cal.id, uid, input.privateNote, true);
       privateNote = input.privateNote.trim() || undefined;
     }
     const vcal = parseICal(updatedIcs).find((c) => c.type === "VCALENDAR")!;
-    const found = findTargetVEvent(vcal, recurrenceId)!;
+    const found = findTargetVEvent(vcal, recurrenceId, cal.timeZone)!;
     return veventToView(this.accountName, cal.id, found.vevent, vcal, {
+      occurrenceId: eventId,
       displayZone: input.timeZone,
       calendarZone: cal.timeZone,
       selfAddresses: this.#selfAddresses(home),
@@ -618,8 +705,14 @@ export class ICloudCalendar {
       throw new Error(`iCloud calendar "${cal.summary}" is read-only.`);
     }
     const { resource, uid, recurrenceId } = await this.#resolveEventResource(cal, eventId);
+    checkScheduling(sendUpdates, this.#selfAddresses(await this.#homeInfo()), resource.ics);
     if (recurrenceId) {
-      const updatedIcs = excludeOccurrenceICal(resource.ics, recurrenceId, this.#now());
+      const updatedIcs = excludeOccurrenceICal(
+        resource.ics,
+        recurrenceId,
+        this.#now(),
+        cal.timeZone
+      );
       await this.#request("PUT", resource.url, {
         body: updatedIcs,
         headers: {
@@ -629,6 +722,9 @@ export class ICloudCalendar {
         },
       });
     } else {
+      // A bare UID explicitly selects the series. Never delete an orphan override.
+      if (!findTargetVEvent(parseICal(resource.ics)[0]))
+        throw new Error("Cannot delete a series without its master.");
       await this.#request("DELETE", resource.url, {
         headers: {
           ...(resource.etag && { "if-match": resource.etag }),
@@ -636,7 +732,7 @@ export class ICloudCalendar {
         },
         allow: [404],
       });
-      await this.#setPrivateNote(cal.id, uid, undefined);
+      await this.#setPrivateNote(cal.id, uid, undefined, true);
     }
     return { account: this.accountName, calendarId: cal.id, eventId, success: true };
   }
@@ -648,15 +744,17 @@ export class ICloudCalendar {
     comment: string | undefined,
     sendUpdates: SendUpdates
   ): Promise<ICloudEventView> {
-    const [home, cal, notes] = await Promise.all([
-      this.#homeInfo(),
-      this.#resolveCalendar(calendarId),
-      this.#loadNotes(),
-    ]);
+    if (sendUpdates === "externalOnly")
+      throw new Error(
+        'externalOnly is Google-only. Use sendUpdates: "all" or "none" for an iCloud RSVP.'
+      );
+    const [home, cal] = await Promise.all([this.#homeInfo(), this.#resolveCalendar(calendarId)]);
     const selfAddresses = this.#selfAddresses(home);
     const { resource, uid, recurrenceId } = await this.#resolveEventResource(cal, eventId);
+    const privateNote = await this.#note(cal.id, uid);
     const updatedIcs = respondEventICal(resource.ics, selfAddresses, response, {
       recurrenceId,
+      calendarZone: cal.timeZone,
       comment,
       nowMs: this.#now(),
     });
@@ -669,11 +767,12 @@ export class ICloudCalendar {
       },
     });
     const vcal = parseICal(updatedIcs).find((c) => c.type === "VCALENDAR")!;
-    const found = findTargetVEvent(vcal, recurrenceId)!;
+    const found = findTargetVEvent(vcal, recurrenceId, cal.timeZone)!;
     return veventToView(this.accountName, cal.id, found.vevent, vcal, {
+      occurrenceId: eventId,
       calendarZone: cal.timeZone,
       selfAddresses,
-      privateNote: notes[noteKey(cal.id, uid)],
+      privateNote,
     })!;
   }
 
@@ -701,10 +800,19 @@ export class ICloudCalendar {
     const checked: Array<{ account: string; calendarId: string; busy: number; error?: string }> =
       [];
 
+    for (const calendarId of new Set(args.calendarIds)) {
+      if (!targets.some((c) => c.id === calendarId || (calendarId === "primary" && c.primary)))
+        checked.push({
+          account: this.accountName,
+          calendarId,
+          busy: 0,
+          error: "Calendar not found.",
+        });
+    }
     await Promise.all(
       targets.map(async (cal) => {
         try {
-          const vtz = buildQueryVTimezone(cal.timeZone, requestedOffset, startMs);
+          const vtz = buildQueryVTimezone(cal.timeZone, requestedOffset, startMs, endMs);
           const answer = await this.#dav(
             "REPORT",
             cal.url,
@@ -727,8 +835,12 @@ export class ICloudCalendar {
                 if (!view) continue;
                 if (view.showAs === "free" || view.status === "cancelled") continue;
                 if (view.myResponseStatus === "declined") continue;
-                const s = eventStartMs(view);
-                const e = eventEndMs(view);
+                const s = view.allDay
+                  ? midnight(view.start!, cal.timeZone, requestedOffset)
+                  : eventStartMs(view);
+                const e = view.allDay
+                  ? midnight(view.end!, cal.timeZone, requestedOffset)
+                  : eventEndMs(view);
                 if (e > s && e > startMs && s < endMs) intervals.push({ start: s, end: e });
               }
             }
@@ -809,6 +921,36 @@ export class CalDavError extends Error {
   }
 }
 
+// A CalDAV resource represents one UID, including any detached instances.
+function matchesUid(ics: string, uid: string) {
+  const roots = parseICal(ics);
+  if (roots.length !== 1 || roots[0].type !== "VCALENDAR") return false;
+  const events = roots[0].children.filter((c) => c.type === "VEVENT");
+  return events.length > 0 && events.every((c) => getProp(c, "UID")?.value === uid);
+}
+
+function checkScheduling(
+  mode: SendUpdates,
+  self: Set<string>,
+  ics: string,
+  changes: string[] = []
+) {
+  if (mode === "all") return;
+  const attendees = parseICal(ics).flatMap((v) =>
+    v.children
+      .filter((c) => c.type === "VEVENT")
+      .flatMap((c) => getProps(c, "ATTENDEE").map((p) => p.value))
+  );
+  if (
+    mode === "externalOnly" ||
+    [...attendees, ...changes].some((a) => !self.has(mailtoAddress(a)?.toLowerCase() ?? ""))
+  ) {
+    throw new Error(
+      'iCloud CalDAV does not support externalOnly or guaranteed silent organizer changes with guests. Use sendUpdates: "all" or Google Calendar.'
+    );
+  }
+}
+
 function noteKey(calendarId: string, uid: string): string {
   return `${calendarId}/${encodeEventSegment(uid)}`;
 }
@@ -874,65 +1016,32 @@ function formatTzOffset(minutes: number): string {
   return `${sign}${hh}${mm}`;
 }
 
-function zoneOffsetAt(timeZone: string, ms: number): number | undefined {
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hourCycle: "h23",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    }).formatToParts(new Date(ms));
-    const part = (type: string) => Number(parts.find((item) => item.type === type)?.value);
-    const wall = Date.UTC(
-      part("year"),
-      part("month") - 1,
-      part("day"),
-      part("hour"),
-      part("minute"),
-      part("second")
-    );
-    return Math.round((wall - Math.floor(ms / 1000) * 1000) / 60000);
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Minimal VTIMEZONE for CalDAV <c:timezone> so server-side <c:expand> evaluates
- * floating-time events in the user's zone instead of defaulting to UTC.
- */
 function buildQueryVTimezone(
   timeZone: string | undefined,
-  fallbackOffsetMinutes: number | undefined,
-  atMs: number
-): string | undefined {
-  const offset = (timeZone ? zoneOffsetAt(timeZone, atMs) : undefined) ?? fallbackOffsetMinutes;
-  if (offset === undefined || (offset === 0 && !timeZone)) return undefined;
-  const off = formatTzOffset(offset);
-  const tzid = timeZone || `UTC${off}`;
+  offset: number | undefined,
+  start: number,
+  end: number
+) {
+  if (!timeZone && !offset) return undefined;
+  const tz = zoneComponent(timeZone ?? `UTC${formatTzOffset(offset!)}`, start, end, offset);
   return [
     "BEGIN:VCALENDAR",
     "VERSION:2.0",
     "PRODID:-//mail-calendar-mcp//iCloud CalDAV//EN",
-    "BEGIN:VTIMEZONE",
-    `TZID:${tzid}`,
-    "BEGIN:STANDARD",
-    "DTSTART:19700101T000000",
-    `TZOFFSETFROM:${off}`,
-    `TZOFFSETTO:${off}`,
-    "END:STANDARD",
-    "END:VTIMEZONE",
+    serializeICal(tz).trim(),
     "END:VCALENDAR",
   ].join("\r\n");
 }
 
-function calendarRangeReport(startUtc: string, endUtc: string, vtimezone?: string): string {
+function calendarRangeReport(
+  startUtc: string,
+  endUtc: string,
+  vtimezone?: string,
+  expand = true
+): string {
+  const expansion = expand ? `<c:expand start="${startUtc}" end="${endUtc}"/>` : "";
   const tz = vtimezone ? `<c:timezone>${escapeXml(vtimezone)}</c:timezone>` : "";
-  return `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data><c:expand start="${startUtc}" end="${endUtc}"/></c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${startUtc}" end="${endUtc}"/></c:comp-filter></c:comp-filter></c:filter>${tz}</c:calendar-query>`;
+  return `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data>${expansion}</c:calendar-data></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="${startUtc}" end="${endUtc}"/></c:comp-filter></c:comp-filter></c:filter>${tz}</c:calendar-query>`;
 }
 
 function calendarUidReport(uid: string): string {

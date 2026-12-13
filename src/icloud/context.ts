@@ -9,6 +9,7 @@ import {
   formatSender,
   sameAddress,
   seedSettings,
+  SETTINGS_TTL_MS,
   type Settings,
   type SettingsStore,
 } from "./settings.js";
@@ -57,7 +58,6 @@ export function loadContext(env: NodeJS.ProcessEnv, options: ContextOptions): Co
   }
   const seed = seedSettings(env, options.preferences);
   const store = options.settingsStore;
-  const SETTINGS_TTL_MS = 60_000;
   let settings = seed;
   let refreshedAt = 0;
   function senderFor(selector?: string): string | undefined {

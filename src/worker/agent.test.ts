@@ -373,3 +373,36 @@ describe("edge Worker fast path for pure Google calls", () => {
     expect(received).toHaveLength(0);
   });
 });
+
+it("uses persisted iCloud settings or SMTP seeds and never routes by signature keys", async () => {
+  const { edgeICloudCalendar } = await import("./accounts.js");
+  const get = vi.fn().mockResolvedValue(null);
+  const env = {
+    OAUTH_KV: { get },
+    APPLE_MAIL_MCP_IMAP_USER: "me@example.com",
+    APPLE_MAIL_MCP_IMAP_PASSWORD: "test",
+    APPLE_MAIL_MCP_SMTP_USER: "smtp@example.com",
+    APPLE_MAIL_MCP_SMTP_FROM: "from@example.com",
+    APPLE_MAIL_MCP_SMTP_ALLOWED_FROM: "alias@example.com",
+    ICLOUD_MAIL_PREFERENCES: JSON.stringify({ signatures: { "other@gmail.com": "external" } }),
+  };
+  const load = async () => (await edgeICloudCalendar(env as never))!.addresses();
+  expect(await load()).toEqual(["smtp@example.com", "from@example.com", "alias@example.com"]);
+  expect(get).toHaveBeenCalledWith("settings:v1");
+  get.mockResolvedValue(
+    JSON.stringify({
+      version: 1,
+      primaryAddress: "saved@example.com",
+      addresses: ["saved@example.com"],
+      signatures: { "other@gmail.com": "external" },
+    })
+  );
+  await load();
+  expect(get).toHaveBeenCalledTimes(1);
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61000);
+  try {
+    expect(await load()).toEqual(["saved@example.com"]);
+  } finally {
+    now.mockRestore();
+  }
+});

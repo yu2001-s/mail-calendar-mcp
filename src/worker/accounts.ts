@@ -8,6 +8,7 @@
  */
 import { GoogleAccounts, kvGoogleAccountStore } from "../google/accounts.js";
 import { importSecretKey } from "../google/crypto.js";
+import { kvSettingsStore, seedSettings, SETTINGS_TTL_MS } from "../icloud/settings.js";
 import { ICloudCalendar } from "../icloud/calendar.js";
 import {
   exchangeCode,
@@ -51,62 +52,48 @@ function googleConfig(env: Env): GoogleClientConfig {
 const edgeGoogleCache = new WeakMap<object, { key: string; accounts: GoogleAccounts }>();
 const edgeICloudCalendarCache = new WeakMap<
   object,
-  { key: string; calendar: ICloudCalendar; addresses: string[] }
+  { key: string; calendar: ICloudCalendar; addresses: string[]; loadedAt: number }
 >();
 
-function parseICloudAddresses(env: Env): string[] {
-  const out = new Set<string>();
-  const add = (value: unknown) => {
-    if (typeof value !== "string") return;
-    const trimmed = value.trim().toLowerCase();
-    if (trimmed.includes("@")) out.add(trimmed);
-  };
-  add(env.APPLE_MAIL_MCP_IMAP_USER);
-  if (typeof env.APPLE_MAIL_MCP_ALLOWED_FROM === "string") {
-    for (const part of env.APPLE_MAIL_MCP_ALLOWED_FROM.split(",")) add(part);
+/** Use the same SMTP bindings on the edge and in MailSession, even if process.env has stale aliases. */
+export function smtpAddressBindings(env: Env) {
+  const smtp: NodeJS.ProcessEnv = {};
+  for (const key of [
+    "APPLE_MAIL_MCP_SMTP_USER",
+    "APPLE_MAIL_MCP_SMTP_FROM",
+    "APPLE_MAIL_MCP_SMTP_ALLOWED_FROM",
+  ]) {
+    smtp[key] = typeof env[key] === "string" ? env[key] : undefined;
   }
-  if (typeof env.ICLOUD_MAIL_PREFERENCES === "string") {
-    try {
-      const prefs = JSON.parse(env.ICLOUD_MAIL_PREFERENCES) as {
-        primaryAddress?: unknown;
-        signatures?: Record<string, unknown>;
-      };
-      add(prefs.primaryAddress);
-      if (prefs.signatures && typeof prefs.signatures === "object") {
-        for (const addr of Object.keys(prefs.signatures)) add(addr);
-      }
-    } catch {
-      // Ignore malformed preferences here; MailSession reports setup errors.
-    }
-  }
-  return [...out];
+  return smtp;
 }
 
-/** Isolate-cached iCloud CalDAV client for edge Worker calendar calls. */
-export function edgeICloudCalendar(
-  env: Env
-): { calendar: ICloudCalendar; addresses: () => string[] } | undefined {
+export async function edgeICloudCalendar(env: Env) {
   const user =
     typeof env.APPLE_MAIL_MCP_IMAP_USER === "string" ? env.APPLE_MAIL_MCP_IMAP_USER.trim() : "";
   const password =
     typeof env.APPLE_MAIL_MCP_IMAP_PASSWORD === "string" ? env.APPLE_MAIL_MCP_IMAP_PASSWORD : "";
   if (!user || !password || !env.OAUTH_KV) return undefined;
   const account =
-    (typeof env.APPLE_MAIL_MCP_IMAP_ACCOUNT === "string" &&
-      env.APPLE_MAIL_MCP_IMAP_ACCOUNT.trim()) ||
-    "iCloud";
-  const cacheKey = JSON.stringify([
-    account,
-    user,
-    password,
-    env.ICLOUD_MAIL_PREFERENCES ?? "",
-    env.APPLE_MAIL_MCP_ALLOWED_FROM ?? "",
-  ]);
+    (typeof env.APPLE_MAIL_MCP_IMAP_ACCOUNT === "string" && env.APPLE_MAIL_MCP_IMAP_ACCOUNT) ||
+    user;
+  const smtp = smtpAddressBindings(env);
+  // Calendar-only deployments may have an IMAP login but no SMTP bindings.
+  if (!Object.values(smtp).some(Boolean)) smtp.APPLE_MAIL_MCP_SMTP_USER = user;
+  const cacheKey = JSON.stringify([account, user, password, smtp, env.ICLOUD_MAIL_PREFERENCES]);
   const existing = edgeICloudCalendarCache.get(env.OAUTH_KV);
-  if (existing && existing.key === cacheKey) {
+  if (existing?.key === cacheKey && Date.now() - existing.loadedAt < SETTINGS_TTL_MS) {
     return { calendar: existing.calendar, addresses: () => existing.addresses };
   }
-  const addresses = parseICloudAddresses(env);
+  const settings =
+    (await kvSettingsStore(env.OAUTH_KV).load()) ??
+    seedSettings(smtp, JSON.parse(env.ICLOUD_MAIL_PREFERENCES ?? "{}"));
+  const addresses = settings.addresses;
+  if (existing?.key === cacheKey) {
+    existing.addresses.splice(0, existing.addresses.length, ...addresses);
+    existing.loadedAt = Date.now();
+    return { calendar: existing.calendar, addresses: () => existing.addresses };
+  }
   const calendar = new ICloudCalendar({
     account,
     user,
@@ -114,7 +101,12 @@ export function edgeICloudCalendar(
     store: env.OAUTH_KV,
     addresses: () => addresses,
   });
-  edgeICloudCalendarCache.set(env.OAUTH_KV, { key: cacheKey, calendar, addresses });
+  edgeICloudCalendarCache.set(env.OAUTH_KV, {
+    key: cacheKey,
+    calendar,
+    addresses,
+    loadedAt: Date.now(),
+  });
   return { calendar, addresses: () => addresses };
 }
 

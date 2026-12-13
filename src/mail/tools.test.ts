@@ -338,6 +338,7 @@ function fakeIcloud() {
         },
         envelope: {
           date: new Date(Date.UTC(2026, 9, 20, 9)),
+          messageId: "<invoice@example.com>",
           subject: "Invoice",
           from: [{ name: "Bob", address: "bob@example.com" }],
           to: [{ address: "peter@poieti.com" }],
@@ -445,6 +446,12 @@ describe("mail tools", () => {
     expect(more.messages.map((m: any) => m.account)).toEqual([ME]);
     const next = gmail.calls.find((c) => c.url.startsWith(`${API}/messages?`))!;
     expect(new URL(next.url).searchParams.get("pageToken")).toBe("p2");
+  });
+
+  it("exposes RFC Message-ID separately from Gmail and IMAP row IDs", async () => {
+    const { messages } = await call("mail_search", { unread: true });
+    expect(messages[1].messageId).toBe("<m1@mail.example.com>");
+    expect(messages[2].messageId).toBe("<invoice@example.com>");
   });
 
   it("gives iCloud rows a snippet and Gmail rows their inbox tab", async () => {

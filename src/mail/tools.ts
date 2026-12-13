@@ -123,6 +123,7 @@ type Account = { kind: "icloud"; name: string } | { kind: "gmail"; name: string 
 
 /** One message as a search result, the same for every account. */
 interface MailRow {
+  messageId?: string;
   id: string;
   threadId?: string;
   account: string;
@@ -456,6 +457,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
     return {
       id: gmailId("message", account, view.id),
       threadId: gmailId("thread", account, view.threadId),
+      messageId: view.messageId,
       account,
       labels: shownLabels(labels, names),
       ...(category && { category }),
@@ -603,6 +605,7 @@ export function registerMailTools(server: McpServer, services: MailServices): vo
                   id: encodeImapId(ctx.account, path, message.uid),
                   account: ctx.account,
                   folder: path,
+                  messageId: envelope.messageId,
                   date: envelope.date ? new Date(envelope.date).toISOString() : undefined,
                   from: addresses(envelope.from)[0] ?? "",
                   to: addresses(envelope.to),
