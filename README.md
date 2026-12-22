@@ -86,8 +86,12 @@ iCloud tools (`src/icloud/`) with the Gmail and Calendar tools
 claude.ai connector performs. Real IMAP integration tests run against
 GreenMail with `RUN_IMAP_IT=1 pnpm test:imap`.
 
-## Attribution
+## License & Attribution
+
+This repository's original work is licensed under the MIT + NO CLAUDE License
+(MITNC-1.0); see [LICENSE](LICENSE).
 
 The transport, MIME, and draft modules derive from
 [sweetrb/apple-mail-mcp](https://github.com/sweetrb/apple-mail-mcp), under the MIT
-license. The original copyright notice is preserved in [LICENSE](LICENSE).
+license. The original copyright and permission notice is preserved in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
